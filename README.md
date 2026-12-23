@@ -13,20 +13,7 @@ Both paths pass through a shared, ordered `PanoramaCorrection` chain. The stages
 
 ## Learned stitcher
 
-The Python default is `tiled_neural` with native RGB residual detail. It consumes
-calibrated fisheye or pinhole source frames and produces 12000x6000 RGB before
-optional correction. Training needs aligned, genuine 12K reference panoramas;
-no fixed scene count establishes quality. Run Python commands from the repository
-root with `python -m panorama.pano_ai.<module>`. Select the engine in
-`panorama/stitching/config.yaml`; callers use `panorama.stitching.stitch(...)`.
-
-Drone/mobile profiles accept originals up to 3500x2100 in either orientation,
-alongside their original supported sizes. Accurate per-frame calibration and
-poses are required. The new detail head requires retraining with
-`panorama_native_rgb_residual_v6` checkpoints; existing v4 weights cannot supply
-it. See the [detailed architecture](panorama/ARCHITECTURE_VARIABLE_TILED.md),
-[training guide](panorama/pano_ai/README.md), and
-[testing guide](panorama/stitching/TESTING.md#neural-native-detail-validation).
+The Python photo entry point uses one joint camera, seam and color model. It accepts overlapping original photos in portrait or landscape orientation and exports a 12000 × 6000 panorama. Train once on paired scenes and use the same checkpoint for photo inference. The calibrated session and classical tools remain available for existing projects. [Training guide](panorama/pano_ai/README.md) · [Interactive model architecture](panorama/pano_ai/model_architecture.html)
 
 ## Build
 
@@ -46,9 +33,9 @@ The Docker build uses the root `Dockerfile`.
 
 ## AI model deployment
 
-The native tiled Python model is the reference implementation. Its tile stream,
-spherical projection and native RGB sampler are not currently exported as an
-Android ONNX graph. The export command writes runtime-contract notes only:
+The joint photo model runs in PyTorch. Android deployment needs a compatible
+runtime for the camera estimator and native renderer. The existing export
+command describes the older calibrated tiled runtime:
 
 ```bash
 python -m panorama.pano_ai.export --output panorama/pano_ai/artifacts/tiled_runtime_contract.json

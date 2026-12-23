@@ -57,6 +57,10 @@ class SeamSupervisionTests(unittest.TestCase):
                     return sample
             with patch('panorama.pano_ai.train.diagnose_seams.VariableTilePanoramaDataset',return_value=Dataset()):
                 report = diagnose(scene,config,root/'diagnostic',(0,0,32,64))
+                wrapped = diagnose(scene, config, root/'wrapped', (8, 60, 12, 32),
+                                   prediction=root/'diagnostic'/'reference.png')
+            self.assertGreater(wrapped['metrics']['trained']['pixel_accuracy_pct'], 99.)
+            self.assertLessEqual(wrapped['metrics']['trained']['l1'], .5/255 + 1e-7)
             self.assertAlmostEqual(report['metrics']['photometric']['l1'],0)
             self.assertTrue((root/'diagnostic/seam.png').exists())
             self.assertTrue((root/'diagnostic/report.json').exists())

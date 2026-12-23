@@ -12,17 +12,29 @@ from .data.tile_dataset import VariableTilePanoramaDataset, iter_tile_batches
 from .highres_correction import HighResolutionCorrectionPipeline, validate_mask
 from .models.panorama_model import PanoramaModel
 from .models.tile_spherical import panorama_contract
-from .data.native_rgb import NativeRGBSource
-from .data.exposure import exposure_settings
+from .data.native_rgb import native_source
+from .data.exposure import stitcher_exposure
 
 
 def run_tiled_inference(
-    scene, config_path, output_dir=None, checkpoint=None, profile="auto"
+    scene, config_path, output_dir=None, checkpoint=None, profile="auto", harmonize_overlaps=None,
 ):
     config_path = Path(config_path).resolve()
     config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     mode = config.get('ai_pipeline', {}).get('mode', 'tiled_neural')
+    if mode == 'joint_photos':
+        mode = config['ai_pipeline']['calibrated_mode']
+    detail = config.get('model', {}).get('detail', {})
+    detail_mode = detail.get('mode', 'features')
+    if harmonize_overlaps is None:
+        harmonize_overlaps = config.get('inference', {}).get('harmonize_overlaps', False)
+    if not isinstance(harmonize_overlaps, bool):
+        raise ValueError('inference.harmonize_overlaps must be a boolean')
+    if detail_mode == 'learned_fusion' and harmonize_overlaps:
+        raise ValueError('The learned_fusion model estimates per-photo color and overlap weights internally; disable harmonize_overlaps')
     if mode == 'source_preserving':
+        if harmonize_overlaps:
+            raise ValueError('Overlap harmonization requires tiled_neural mode')
         if checkpoint is not None:
             raise ValueError('A panorama checkpoint is for tiled_neural mode; source_preserving uses per-task checkpoints')
         from .source_inference import run_source_inference
@@ -30,11 +42,18 @@ def run_tiled_inference(
     if mode != 'tiled_neural':
         raise ValueError('Unknown ai_pipeline mode')
     model_cfg, inference_cfg = config["model"], config["inference"]
+    checkpoint_path = Path(checkpoint) if checkpoint else config_path.parent / inference_cfg['checkpoint']
     device, scene = (
         torch.device("cuda" if torch.cuda.is_available() else "cpu"),
         Path(scene).resolve(),
     )
     correction_pipeline = HighResolutionCorrectionPipeline(config, config_path, device)
+    if detail_mode == 'learned_fusion':
+        if any(enabled for stage, enabled in correction_pipeline.toggles.items() if stage != 'combined'):
+            raise ValueError('Use the combined correction network for learned_fusion')
+        finisher = correction_pipeline.models.get('combined')
+        if finisher is not None and not getattr(finisher, 'inference_halo', 0):
+            raise ValueError('Learned fusion requires a v2 combined correction checkpoint for float inference')
     shape = (model_cfg['output_height'], model_cfg['output_width'])
     from panorama.stitching.defects import load_defect_masks, union_masks, save_defect_masks
     defects = load_defect_masks(scene, shape)
@@ -48,6 +67,8 @@ def run_tiled_inference(
         config["input"]["min_frames"],
         config["input"]["max_frames"],
         input_config=config['input'], profile=profile,
+        exposure_config=stitcher_exposure(config['input'], detail_mode),
+        match_white_balance=harmonize_overlaps,
     )
     sample = dataset[
         next(
@@ -56,37 +77,21 @@ def run_tiled_inference(
             if path.resolve() == scene
         )
     ]
-    profile_name, capture_profile = validate_frame_set(
-        [tuple(size.int().tolist()) for size in sample["image_size"]],
-        config["input"],
-        profile,
-    )
-    expected_projection = 0.0 if capture_profile["projection"] == "fisheye_180" else 1.0
-    if not bool(torch.all(sample["camera_params"][:, 4] == expected_projection)):
-        raise ValueError(
-            f"{profile_name} camera.json projection does not match its configured profile"
-        )
-    checkpoint_path = (
-        Path(checkpoint)
-        if checkpoint
-        else config_path.parent / inference_cfg["checkpoint"]
-    )
+    profile_name, _ = validate_frame_set(sample['image_size'].int().tolist(), config['input'], profile)
     state = torch.load(
-        checkpoint_path.resolve(), map_location=device, weights_only=False
+        checkpoint_path.resolve(), map_location='cpu', weights_only=False
     )
-    detail = model_cfg.get('detail', {})
-    detail_mode = detail.get('mode', 'features')
     expected_contract = panorama_contract(detail_mode)
-    if detail_mode == 'rgb_residual' and state.get('contract') != expected_contract:
+    if detail_mode != 'features' and state.get('contract') != expected_contract:
         raise ValueError(f'Native RGB blending requires {expected_contract}; retrain with the current preprocessing')
     trained_detail = state.get('config', {}).get('model', {}).get('detail', {})
     if (trained_detail.get('mode', 'features') != detail_mode
-            or (detail_mode == 'rgb_residual' and trained_detail.get('residual_scale', .1) != detail.get('residual_scale', .1))):
-        raise ValueError('Panorama detail architecture differs from checkpoint; retrain rgb_residual or select the checkpoint architecture explicitly')
+            or (detail_mode != 'features' and trained_detail.get('residual_scale', .1) != detail.get('residual_scale', .1))):
+        raise ValueError('Panorama detail architecture differs from checkpoint; use the matching training config')
     if state.get('contract') != expected_contract and not inference_cfg.get('allow_legacy_checkpoint', False):
         raise ValueError(f'Checkpoint contract does not match {expected_contract}. Retrain, or explicitly set inference.allow_legacy_checkpoint for a same-architecture comparison only.')
-    trained_exposure = exposure_settings(state.get('config', {}).get('input', {}).get('exposure_compensation'))
-    inference_exposure = exposure_settings(config['input'].get('exposure_compensation'))
+    trained_exposure = stitcher_exposure(state.get('config', {}).get('input', {}), detail_mode)
+    inference_exposure = stitcher_exposure(config['input'], detail_mode)
     if state.get('contract') == expected_contract and trained_exposure != inference_exposure:
         raise ValueError('Exposure preprocessing must match the training checkpoint configuration')
     model = PanoramaModel(
@@ -104,9 +109,12 @@ def run_tiled_inference(
     ).to(device)
     weights = state.get('ema') if isinstance(state, dict) and inference_cfg.get('use_ema', True) else None
     model.load_state_dict(weights if weights is not None else state.get("model", state), strict=True)
+    checkpoint_contract = state.get('contract')
+    selected_weights = 'ema' if weights is not None else 'model'
+    del state, weights
     model.eval()
     batch_size = int(inference_cfg.get("tile_batch_size", 4))
-    source_sampler = NativeRGBSource(sample, coverage_size=shape) if detail_mode == 'rgb_residual' else None
+    source_sampler = native_source(detail_mode, sample, coverage_size=shape, harmonize=harmonize_overlaps)
     with torch.inference_mode():
         prediction = model.forward_scene(
             lambda: iter_tile_batches(
@@ -118,11 +126,14 @@ def run_tiled_inference(
             batch_size,
             source_sampler=source_sampler,
         )[0]
-    initial = (
-        (prediction.permute(1, 2, 0).cpu().numpy().clip(0, 1) * 255)
-        .round()
-        .astype(np.uint8)
-    )
+    float_panorama = prediction.permute(1, 2, 0).float().cpu().numpy()
+    del prediction, model
+    initial = np.empty(float_panorama.shape, dtype=np.uint8)
+    for y in range(0, len(initial), 128):
+        initial[y:y+128] = np.rint(float_panorama[y:y+128] * 255).clip(0, 255)
+    float_finish = detail_mode == 'learned_fusion' and 'combined' in correction_pipeline.models
+    if not float_finish:
+        del float_panorama
     output = (
         Path(output_dir or config_path.parent / inference_cfg["output_dir"])
         / sample["scene"]
@@ -142,15 +153,14 @@ def run_tiled_inference(
         validate_mask(correction_mask, shape)
     if 'ghost_removal' in correction_pipeline.models:
         validate_mask(auxiliary.get('ghost_mask'), shape)
-    corrected, corrections = correction_pipeline.run(
-        initial,
-        correction_mask,
-        model_cfg["tile_size"],
-        model_cfg["tile_overlap"],
-        output_dir=output,
-        auxiliary=auxiliary,
-        defect_masks=defects,
-    )
+    if float_finish:
+        corrected, corrections = correction_pipeline.finish_learned_panorama(
+            float_panorama, coverage, model_cfg['tile_size'])
+        del float_panorama
+    else:
+        corrected, corrections = correction_pipeline.run(
+            initial, correction_mask, model_cfg["tile_size"], model_cfg["tile_overlap"],
+            output_dir=output, auxiliary=auxiliary, defect_masks=defects)
     Image.fromarray(corrected).save(output / "final_corrected_panorama.png")
     Image.fromarray(corrected).save(output / "final_panorama.png")
     Image.fromarray(corrected).save(
@@ -166,11 +176,12 @@ def run_tiled_inference(
         "tile_overlap": model_cfg["tile_overlap"],
         "output_resolution": [model_cfg["output_width"], model_cfg["output_height"]],
         "checkpoint": str(checkpoint_path),
-        "checkpoint_contract": state.get('contract'),
+        "checkpoint_contract": checkpoint_contract,
         "inference_contract": expected_contract,
         "detail_mode": detail_mode,
+        "harmonize_overlaps": harmonize_overlaps,
         "exposure": sample['exposure'],
-        "weights": 'ema' if weights is not None else 'model',
+        "weights": selected_weights,
         "device": str(device),
         "corrections": corrections,
         "defects": save_defect_masks(output, defects),
@@ -188,6 +199,7 @@ def main():
     parser.add_argument("--config", default="../stitching/config.yaml")
     parser.add_argument("--checkpoint")
     parser.add_argument("--output-dir")
+    parser.add_argument('--harmonize-overlaps', action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument(
         "--profile",
         default="auto",
@@ -200,6 +212,7 @@ def main():
         args.output_dir,
         args.checkpoint,
         args.profile,
+        args.harmonize_overlaps,
     )
 
 

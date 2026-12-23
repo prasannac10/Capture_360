@@ -12,7 +12,8 @@ from .data.tile_dataset import (
 )
 from .models.panorama_model import PanoramaModel
 from .models.tile_spherical import panorama_contract
-from .data.native_rgb import NativeRGBSource
+from .data.exposure import stitcher_exposure
+from .data.native_rgb import native_source
 from .utils.ema import EMA
 from .train.panorama_loss import PanoramaLoss
 from .train.metrics import image_quality, seam_quality
@@ -27,8 +28,8 @@ def run_scene(
     # tile_size/overlap are supplied by caller through model attributes in the closure below.
     if train:
         optimizer.zero_grad(set_to_none=True)
-    native = getattr(model.decoder, 'detail_mode', 'features') == 'rgb_residual'
-    source_sampler = NativeRGBSource(sample) if native else None
+    source_sampler = native_source(getattr(model.decoder, 'detail_mode', 'features'), sample)
+    native = source_sampler is not None
     output_region = None
     if native:
         oh, ow = model.decoder.output_size
@@ -44,11 +45,11 @@ def run_scene(
             # Oversample overlaps with actual view disagreement. Validation
             # uses fixed crops and does not depend on the training sampler.
             ph, pw = min(128, oh), min(256, ow)
-            _, coverage, disagreement = source_sampler((0, 0, ph, pw), (ph, pw), device)
+            coverage, seam_mask = source_sampler.training_masks((0, 0, ph, pw), (ph, pw), device)
             supported = coverage[0, 0] > 0
             candidates = torch.nonzero(supported)
             if float(torch.rand(())) < sample.get('_seam_crop_probability', .5):
-                seams = torch.nonzero((source_sampler.last_diagnostics['seam_mask'][0, 0] > 0) & supported)
+                seams = torch.nonzero((seam_mask[0, 0] > 0) & supported)
                 if len(seams):
                     candidates = seams
             if not len(candidates):
@@ -81,11 +82,11 @@ def run_scene(
             gt = F.interpolate(gt, pred.shape[-2:], mode='bilinear', align_corners=False, antialias=True)
         coverage = None
         if native:
-            _, coverage, _ = source_sampler(output_region, model.decoder.output_size, device)
+            coverage, seam_mask = source_sampler.training_masks(output_region, model.decoder.output_size, device)
             if not bool(coverage.any()):
                 raise ValueError('Training/evaluation crop has no observed source pixels')
         if criterion is not None:
-            loss = criterion(pred, gt, mask=coverage, seam_mask=source_sampler.last_diagnostics['seam_mask']) if native else criterion(pred, gt)
+            loss = criterion(pred, gt, mask=coverage, seam_mask=seam_mask) if native else criterion(pred, gt)
         elif coverage is not None:
             loss = ((pred - gt).abs() * coverage).sum() / (coverage.sum() * pred.shape[1]).clamp_min(1)
         else:
@@ -94,7 +95,7 @@ def run_scene(
             raise ValueError('Non-finite panorama training loss')
         quality = image_quality(pred, gt, mask=coverage) if return_metrics else None
         if return_metrics and native:
-            quality.update(seam_quality(pred, gt, source_sampler.last_diagnostics['seam_mask']))
+            quality.update(seam_quality(pred, gt, seam_mask))
         if train:
             if scaler and scaler.is_enabled():
                 old_scale = scaler.get_scale()
@@ -123,6 +124,8 @@ def main(argv=None):
     root = Path(__file__).resolve().parent
     cfg = yaml.safe_load((root / a.config).read_text())
     m = cfg["model"]
+    detail_mode = m.get('detail', {}).get('mode', 'features')
+    exposure = stitcher_exposure(cfg['input'], detail_mode)
     tr = cfg["training"]
     if tr.get('mode', 'supervised') != 'supervised':
         raise NotImplementedError('The panorama trainer currently supports supervised mode only')
@@ -140,6 +143,7 @@ def main(argv=None):
         cfg["input"]["max_frames"],
         tr.get("max_tiles_per_frame"),
         input_config=cfg['input'],
+        exposure_config=exposure,
     )
     val = (
         VariableTilePanoramaDataset(
@@ -151,6 +155,7 @@ def main(argv=None):
             cfg["input"]["max_frames"],
             tr.get("max_tiles_per_frame"),
             input_config=cfg['input'],
+            exposure_config=exposure,
         )
         if tr.get("val_data") and (root / tr["val_data"]).exists()
         else None
@@ -165,7 +170,7 @@ def main(argv=None):
         m["attention"]["heads"],
         m["attention"].get("layers", 2),
         tr.get("decoder_output_tile", 1024),
-        detail_mode=m.get('detail', {}).get('mode', 'features'),
+        detail_mode=detail_mode,
         residual_scale=m.get('detail', {}).get('residual_scale', .1),
         checkpoint_encoder=tr.get('checkpoint_encoder', False),
     ).to(dev)
@@ -181,7 +186,7 @@ def main(argv=None):
     out.mkdir(parents=True, exist_ok=True)
     best = float("inf")
     epochs = a.epochs or tr["epochs"]
-    native = m.get('detail', {}).get('mode', 'features') == 'rgb_residual'
+    native = detail_mode != 'features'
     crops_per_scene = int(tr.get('native_crops_per_scene', 4)) if native else 1
     if crops_per_scene <= 0:
         raise ValueError('native_crops_per_scene must be positive')
@@ -190,7 +195,7 @@ def main(argv=None):
                             mixed_precision=scaler.is_enabled(),
                             validation_weights='ema' if ema else 'model',
                             loss_definition='weighted panorama objective; l1 is logged separately',
-                            evaluation_scope='five fixed plus up to three ownership-boundary native crops per scene' if native else 'full panorama')
+                            evaluation_scope='five fixed plus up to three seam-supervised native crops per scene' if native else 'full panorama')
 
     def prep(s):
         s = dict(s)
@@ -242,10 +247,10 @@ def main(argv=None):
                     ch, cw = min(sample['_native_crop_size'], oh), min(sample['_native_crop_size'], ow)
                     origins = list(dict.fromkeys([(0, 0), (0, ow - cw), (oh - ch, 0),
                                                    (oh - ch, ow - cw), ((oh - ch) // 2, (ow - cw) // 2)]))
-                    preview = NativeRGBSource(sample)
+                    preview = native_source(detail_mode, sample)
                     ph, pw = min(128, oh), min(256, ow)
-                    preview((0, 0, ph, pw), (ph, pw), dev)
-                    boundary_pixels = torch.nonzero(preview.last_diagnostics['seam_mask'][0, 0] > 0)
+                    _, seam_mask = preview.training_masks((0, 0, ph, pw), (ph, pw), dev)
+                    boundary_pixels = torch.nonzero(seam_mask[0, 0] > 0)
                     if len(boundary_pixels):
                         for index in sorted(set((len(boundary_pixels)//4, len(boundary_pixels)//2, 3*len(boundary_pixels)//4))):
                             row, col = boundary_pixels[index].tolist()
@@ -258,7 +263,7 @@ def main(argv=None):
                 for origin in origins:
                     if origin is not None:
                         sample['_validation_crop_origin'] = origin
-                        _, coverage, _ = NativeRGBSource(sample)((*origin, ch, cw), (oh, ow), dev)
+                        coverage, _ = preview.training_masks((*origin, ch, cw), (oh, ow), dev)
                         if not bool(coverage.any()):
                             continue
                     val_rows.append(run_scene(model, sample, dev, tile_bs, False, criterion=criterion,

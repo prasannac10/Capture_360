@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Joint panorama model | Capture360</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --paper: #f1f5f0;
+      --ink: #17332f;
+      --muted: #43605a;
+      --accent: #155b4e;
+      --line: #c2d0c6;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--paper); color: var(--ink); font: 16px/1.55 "Segoe UI", sans-serif; }
+    main { max-width: 1040px; margin: auto; padding: 46px 24px; }
+    h1, h2, p { margin: 0 0 .65em; }
+    h1 { font-size: clamp(30px, 4vw, 44px); line-height: 1.12; letter-spacing: -.035em; }
+    h2 { margin-top: 1.5em; font-size: 23px; }
+    p { max-width: 78ch; }
+    a { color: var(--accent); }
+    :focus-visible { outline: 3px solid #247a65; outline-offset: 2px; }
+    .overview { display: flex; justify-content: space-between; align-items: center; gap: 32px; }
+    .overview p { margin: 0; }
+    .total { flex-shrink: 0; border-left: 3px solid #5c9885; padding-left: 20px; font-variant-numeric: tabular-nums; }
+    .total strong { display: block; font-size: 35px; line-height: 1.15; }
+    .flow { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin: 16px 0 8px; }
+    .flow a { position: relative; display: block; padding: 12px; background: white; border: 1px solid var(--line); border-radius: 8px; text-decoration: none; }
+    .flow a:hover { border-color: var(--accent); }
+    .flow a + a::before { content: "→"; position: absolute; left: -15px; top: 35%; width: 15px; text-align: center; color: var(--muted); }
+    .flow b, .flow span { display: block; }
+    .flow span, small, footer { color: var(--muted); }
+    details { margin: 10px 0; background: white; border: 1px solid var(--line); border-radius: 8px; padding: 0 18px; scroll-margin-top: 12px; }
+    details:target { border-color: var(--accent); }
+    summary { padding: 14px 0; cursor: pointer; font-weight: 650; }
+    summary small { margin-left: 10px; font-weight: 450; }
+    details details { background: #f7f9f6; margin: 8px 0 12px; }
+    details details summary { padding: 9px 0; }
+    .scroll { overflow-x: auto; margin: 8px 0 16px; }
+    table { width: 100%; border-collapse: collapse; }
+    caption { text-align: left; font-weight: 600; }
+    th, td { padding: 7px 10px 7px 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+    th:last-child, td:last-child { text-align: right; font-variant-numeric: tabular-nums; }
+    thead th { color: var(--muted); font-size: .9em; }
+    ul { padding-left: 22px; }
+    code { font-family: Consolas, monospace; }
+    footer { display: flex; flex-wrap: wrap; gap: 6px 18px; margin-top: 28px; }
+    @media (max-width: 720px) {
+      main { padding: 26px 16px; }
+      .overview { align-items: flex-start; flex-direction: column; gap: 16px; }
+      .flow { grid-template-columns: repeat(2, 1fr); gap: 8px; }
+      .flow a + a::before { content: none; }
+      summary small { display: block; margin-left: 16px; }
+    }
+  </style>
+</head>
+<body>
+<main>
+  <header class="overview">
+    <div>
+      <h1>Joint photo-to-panorama model</h1>
+      <p>One checkpoint turns overlapping photos into a <strong>12000 × 6000</strong>
+        equirectangular panorama. Camera geometry is shared across tiles. Each tile samples the original photos.</p>
+    </div>
+    <div class="total"><strong id="total-params">442,335</strong>trainable parameters</div>
+  </header>
+
+  <h2>Model flow</h2>
+  <nav class="flow" aria-label="Open a model block">
+    <a href="#camera"><b>Camera encoder</b><span data-module="camera">439,749</span></a>
+    <a href="#alignment"><b>Overlap alignment</b><span data-module="alignment">4</span></a>
+    <a href="#seam"><b>Seam and local warp</b><span data-module="seam">1,507</span></a>
+    <a href="#finish"><b>RGB finishing head</b><span data-module="finish">1,075</span></a>
+  </nav>
+  <p><small>Counts are for the configured <code>JointPanorama(dim=96)</code>. Weights are shared across photos and tiles. Adding photos changes the number of patch tokens and the computation per scene.</small></p>
+
+  <details id="input">
+    <summary>Input photos <small>Original RGB and two geometry previews</small></summary>
+    <p>Supply at least two overlapping pinhole photos. Portrait and landscape photos can be mixed.
+      File inputs follow their EXIF orientation. Tensor inputs are already-upright CHW uint8 RGB.
+      The first photo defines the panorama’s forward and up directions.</p>
+    <ul>
+      <li>The camera encoder receives an aspect-preserving RGB preview with a long edge of up to 320 pixels.</li>
+      <li>Overlap alignment starts from a grayscale preview with a long edge of up to 768 pixels. Its last update samples full-resolution grayscale patches from the originals.</li>
+      <li>The renderer retains access to each original, including 1080 × 2400 and 2400 × 1080 inputs.</li>
+      <li>For 42 photos at either of those sizes, the input contains 108,864,000 pixel locations and 326,592,000 RGB values. The camera encoder compares 1,512 overview tokens across the set.</li>
+    </ul>
+  </details>
+
+  <details id="camera" open>
+    <summary>Camera encoder <small>439,749 parameters · rotation, intrinsics and color gains per photo</small></summary>
+    <p>The encoder extracts 36 patches per photo. Attention exchanges information across the full set,
+      while a descriptor branch compares local patches between views. The resulting cameras position
+      the photos on the sphere.</p>
+
+    <details>
+      <summary>Shared convolutional encoder <small data-module="camera.features">135,960</small></summary>
+      <p>Each stage uses a bias-free 3 × 3 convolution with stride 2 and padding 1, followed by
+        four-group GroupNorm with trainable scale and bias, then GELU.</p>
+      <div class="scroll"><table>
+        <thead><tr><th scope="col">RGB feature channels</th><th scope="col">Convolution weights</th><th scope="col">GroupNorm</th><th scope="col">Stage total</th></tr></thead>
+        <tbody>
+          <tr><td>3 → 24</td><td>648</td><td>48</td><td>696</td></tr>
+          <tr><td>24 → 48</td><td>10,368</td><td>96</td><td>10,464</td></tr>
+          <tr><td>48 → 96</td><td>41,472</td><td>192</td><td>41,664</td></tr>
+          <tr><td>96 → 96</td><td>82,944</td><td>192</td><td>83,136</td></tr>
+        </tbody>
+      </table></div>
+      <p>Adaptive average pooling gives each view a 6 × 6 grid. With <code>N</code> photos,
+        the local feature tensor has shape <code>[N, 36, 96]</code>.</p>
+    </details>
+
+    <details>
+      <summary>Position and reference embeddings <small>576</small></summary>
+      <ul>
+        <li><code>Linear(4, 96)</code> embeds each patch location and the photo’s normalized width and height
+          (<span data-module="camera.position">480</span> parameters).</li>
+        <li>A learned vector identifies the first view (<span data-parameter="camera.reference">96</span> parameters).
+          Each token also receives the mean feature of its own photo.</li>
+      </ul>
+    </details>
+
+    <details>
+      <summary>Cross-view attention <small data-module="camera.attention">279,936</small></summary>
+      <p>Three transformer layers process <code>[1, 36N, 96]</code> tokens. Each layer has
+        four attention heads of width 24, pre-normalization, residual connections, GELU in the
+        feed-forward path and zero dropout.</p>
+      <div class="scroll"><table>
+        <thead><tr><th scope="col">Inside one transformer layer</th><th scope="col">Parameters</th></tr></thead>
+        <tbody>
+          <tr><td>Query, key, value and attention output projections</td><td>37,248</td></tr>
+          <tr><td>Feed-forward network, 96 → 288 → 96</td><td>55,680</td></tr>
+          <tr><td>Two LayerNorms, width 96</td><td>384</td></tr>
+        </tbody>
+        <tfoot><tr><th scope="row">One layer, repeated three times with independent weights</th><td>93,312</td></tr></tfoot>
+      </table></div>
+    </details>
+
+    <details>
+      <summary>Per-photo camera readout <small data-module="camera.readout">20,173</small></summary>
+      <p>The mean contextual feature of each photo is concatenated with that of the first photo.
+        LayerNorm on 192 features (384 parameters) feeds Linear 192 → 96 (18,528), GELU,
+        then Linear 96 → 13 (1,261).</p>
+      <p>Six values form an orthonormal rotation, two set focal lengths, two locate the principal
+        point and three set RGB gains in linear light. The six-value identity seed is a fixed PyTorch buffer.</p>
+    </details>
+
+    <details>
+      <summary>Patch descriptors and rotation refinement <small data-module="camera.descriptor">3,104</small></summary>
+      <p>A parallel Linear 96 → 32 projects the pooled convolutional features. L2-normalized
+        descriptors score pairs of patches across photos. The readout’s rotations and intrinsics
+        supply the initial patch rays. Mutual soft matches between nearby rays refine the rotations,
+        with the first view as the reference.</p>
+    </details>
+  </details>
+
+  <details id="alignment">
+    <summary>Overlap alignment <small>4 parameters · two preview updates and one native update</small></summary>
+    <p>Each view compares brightness gradients with up to six neighboring views. A robust,
+      damped least-squares solve estimates one small rotation update at each scale.</p>
+    <ul>
+      <li>Coarse update on a 96 × 96 grayscale grid with 16 × 16 sample points.</li>
+      <li>Fine update on a 384 × 384 grayscale grid with 32 × 32 sample points.</li>
+      <li>Each preview scale learns one log damping value and one sigmoid step value. The native update shares the fine scale’s two parameters.</li>
+    </ul>
+    <details><summary>Inside the native-resolution update <small>5 × 5 original pixels per reference patch</small></summary>
+      <p>Each photo supplies an 8 × 8 grid of patch centers. The current cameras project each patch into up to six neighboring views. Only complete, textured windows with correlated detail contribute. The solver fits a local brightness offset and gain to each pair before comparing gradients.</p>
+      <p>Each supported view takes one bounded rotation step. The first camera stays fixed. Flat sky, missing overlap, and poorly constrained geometry can leave a view with no native update. This step refines nearby poses before the seam head blends RGB.</p>
+    </details>
+  </details>
+
+  <details id="seam">
+    <summary>Seam and local warp <small>1,507 parameters · native-pixel fusion</small></summary>
+    <p>The camera rotations and intrinsics project each output ray into the original photos.
+      Bilinear sampling and the camera’s learned RGB gains produce a candidate color per visible view.</p>
+    <p>The ten input channels comprise candidate RGB, footprint-weighted mean RGB, absolute RGB
+      disagreement and footprint weight. A 3 × 3 convolution maps 10 → 16 (1,456 parameters),
+      followed by GELU and a 1 × 1 convolution mapping 16 → 3 (51). All three outputs pass through tanh.</p>
+    <p>One output controls the blending weight through <code>footprint × exp(8 × score)</code>.
+      The other two adjust source sampling by up to three native pixels per axis in overlaps.
+      Weighted colors from the adjusted locations are normalized and blended.</p>
+  </details>
+
+  <details id="finish">
+    <summary>RGB finishing head and output <small>1,075 parameters · 72 megapixels</small></summary>
+    <p>The head receives seven channels comprising blended RGB, RGB disagreement and the
+      clipped sum of footprint weights. A 3 × 3 convolution maps 7 → 16 (1,024 parameters),
+      followed by GELU and a 1 × 1 convolution mapping 16 → 3 (51).</p>
+    <p>It adds <code>0.05 × tanh(residual)</code> to the blend and clips RGB to [0, 1].
+      The renderer uses a two-pixel halo and wraps across the longitude boundary. The default
+      output tensor is CPU uint8 RGBA with shape <code>[6000, 12000, 4]</code>.
+      Alpha marks directions covered by a source photo.</p>
+  </details>
+
+  <details id="training">
+    <summary>Joint training <small>One optimizer and one deployment checkpoint</small></summary>
+    <p>AdamW updates the camera, alignment, seam and finishing parameters together. Training combines
+      camera and patch-match supervision, photometric reprojection, whole-scene reconstruction and
+      native-scale overlap losses. Calibrated captures provide additional camera labels. Perspective
+      views drawn from a reference panorama also provide known rotations.</p>
+    <p>Validation measures overview coverage, RGB error, native overlap error where available and
+      rotation error for labeled cameras. The lowest held-out joint loss selects the checkpoint.</p>
+  </details>
+
+  <footer>
+    <a href="models/joint_panorama.py">Model implementation</a>
+    <a href="train/configs/joint_panorama.yaml">Default configuration</a>
+    <a href="train/train_joint.py">Trainer</a>
+    <a href="README.md">Dataset and commands</a>
+    <a href="model_architecture.svg">Printable diagram</a>
+  </footer>
+</main>
+<script>
+  function openBlock(id) {
+    const block = document.getElementById(id);
+    if (block && block.tagName === "DETAILS") block.open = true;
+  }
+  document.querySelectorAll(".flow a").forEach(link => {
+    link.addEventListener("click", () => openBlock(link.hash.slice(1)));
+  });
+  function followFragment() { openBlock(location.hash.slice(1)); }
+  window.addEventListener("hashchange", followFragment);
+  followFragment();
+</script>
+</body>
+</html>

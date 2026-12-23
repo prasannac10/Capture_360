@@ -12,6 +12,8 @@ from torch import nn
 from panorama.pano_ai.data.exposure import (solve_overlap_gains, apply_exposure,
                                            estimate_exposure, linear_to_srgb)
 from panorama.pano_ai.data.tile_dataset import VariableTilePanoramaDataset, iter_tile_batches
+from panorama.pano_ai.data.native_rgb import NativeRGBSource
+from panorama.pano_ai.models.tile_spherical import ypr_to_rot
 from panorama.pano_ai.models.combined_restoration import (CombinedRestorationUNet,
     LegacyCombinedRestorationUNet, COMBINED_CONTRACT, LEGACY_COMBINED_CONTRACT)
 from panorama.pano_ai.highres_correction import apply_tiled_model, HighResolutionCorrectionPipeline
@@ -22,6 +24,47 @@ torch.set_num_threads(1)
 
 
 class ExposureTests(unittest.TestCase):
+    def test_relative_white_balance_across_longitude_and_isolated_frame(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # A warm scene seen with different white balance and exposure on
+            # either side of longitude 180. The third frame faces away.
+            neutral = np.array([.22, .16, .10], np.float32)
+            factors = np.array([[1.25, 1., .8], [.8, 1., 1.25], [1., 1., 1.]])
+            factors *= np.array([[.8], [1.25], [1.]])
+            paths = []
+            for index, factor in enumerate(factors):
+                pixels = np.rint(linear_to_srgb(neutral * factor) * 255).astype('uint8')
+                path = Path(tmp) / f'{index}.png'
+                Image.fromarray(np.tile(pixels, (32, 32, 1))).save(path)
+                paths.append(path)
+            sample = dict(frame_paths=paths, image_size=torch.tensor([[32., 32.]] * 3),
+                          poses=ypr_to_rot(torch.tensor([[160., 0., 0.], [-160., 0., 0.], [0., 0., 0.]])),
+                          camera_params=torch.tensor([[20., 20., 16., 16., 1., 0.]] * 3),
+                          tile_specs=[[(0, 0, 32, 32)]] * 3)
+            cfg = dict(preview_width=128, min_overlap=16)
+            region, size, cpu = (0, 0, 64, 128), (64, 128), torch.device('cpu')
+            sample['exposure'] = estimate_exposure(sample, cfg)
+            before, _, _ = NativeRGBSource(sample)(region, size, cpu)
+            balanced = estimate_exposure(sample, cfg, match_white_balance=True)
+            sample['exposure'] = balanced
+            self.assertEqual(balanced['rgb_gains'][2], [1., 1., 1.])
+            self.assertEqual(balanced['white_balance']['red_green']['overlap_pairs'], 1)
+            self.assertLess(balanced['white_balance']['blue_green']['mean_log_error_after'], .02)
+            tiles = [chunk[1][0, :, 0, 0] for chunk in iter_tile_batches(sample, 32, 8)]
+            torch.testing.assert_close(tiles[0], tiles[1], atol=.005, rtol=0)
+            sampler = NativeRGBSource(sample, blend_consistent_detail=True)
+            after, valid, _ = sampler(region, size, cpu)
+            self.assertFalse(after[valid.expand_as(after) == 0].any())
+            reference = torch.from_numpy(linear_to_srgb(neutral))
+            row = torch.arange(-16, 16) % size[1]
+            self.assertTrue(valid[0, 0, 32, row].all())
+            before_error = (before[0, :, 32, row].T - reference).abs().mean()
+            after_error = (after[0, :, 32, row].T - reference).abs().mean()
+            self.assertLess(after_error, before_error * .1)
+            torch.testing.assert_close(after[0, :, 32, 0], tiles[0], atol=.005, rtol=0)
+            wrap, _, _ = sampler((32, -16, 1, 32), size, cpu)
+            torch.testing.assert_close(wrap[0, :, 0], after[0, :, 32, row], atol=1e-6, rtol=0)
+
     def test_known_relative_exposures_and_isolated_frame(self):
         scene = np.random.default_rng(4).uniform(.05, .25, (16, 32))
         luminance = [scene * factor for factor in (.5, 1, 2, 1)]

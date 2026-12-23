@@ -17,7 +17,8 @@ import yaml
 
 from .. import train_tiled
 from ..data.tile_dataset import VariableTilePanoramaDataset
-from ..data.native_rgb import NativeRGBSource
+from ..data.native_rgb import NativePhotoSource, NativeRGBSource
+from ..data.exposure import stitcher_exposure
 from ..models.panorama_model import PanoramaModel
 from ..models import panorama_model
 from ..models.tile_spherical import panorama_contract
@@ -43,7 +44,7 @@ def instrument(model, optimizer, criterion):
         (criterion, 'forward', 'bench.loss'),
         (panorama_model, 'project_tile_features', 'bench.feature_projection'),
         (NativeRGBSource, '__call__', 'bench.native_rgb_loading_projection'),
-        (NativeRGBSource, '_image', 'bench.native_photo_loading'),
+        (NativePhotoSource, '_image', 'bench.native_photo_loading'),
         (torch.Tensor, 'backward', 'bench.backward'),
     ):
         stack.enter_context(patch.object(obj, method, wrap(getattr(obj, method), label)))
@@ -135,8 +136,10 @@ def main(argv=None):
     if device.type == 'cuda':
         torch.cuda.manual_seed_all(args.seed)
     started = time.perf_counter()
+    detail = m.get('detail', {})
     dataset = VariableTilePanoramaDataset(scene.parent, True, m['tile_size'], m['tile_overlap'],
-                                          input_config=config['input'])
+                                          input_config=config['input'],
+                                          exposure_config=stitcher_exposure(config['input'], detail.get('mode', 'features')))
     index = next(i for i, path in enumerate(dataset.scenes) if path.resolve() == scene)
     sample = dataset[index]
     sample.update(_tile_size=m['tile_size'], _overlap=m['tile_overlap'],
@@ -144,7 +147,6 @@ def main(argv=None):
                   _seam_crop_probability=tr.get('seam_crop_probability', .5))
     load_seconds = time.perf_counter() - started
     scene_hash = fingerprint(sample, scene)
-    detail = m.get('detail', {})
     model = PanoramaModel(m['feature_dim'], (m['pano_feature_height'], m['pano_feature_width']),
                           (m['train_output_height'], m['train_output_width']), m['tile_size'],
                           m['encoder']['backbone'], m['encoder']['pretrained'] and not args.checkpoint,

@@ -51,7 +51,7 @@ input:
     max_log_mad: 0.2
   profile: auto
   min_frames: 4
-  max_frames: 30
+  max_frames: 40
   recommended_fisheye_frames: [4,8]
   recommended_pinhole_frames: [20,30]
   supported_projections: [fisheye_180,pinhole]
@@ -60,8 +60,8 @@ input:
     # Ranges accept smaller originals in either orientation. Exact profiles
     # retain priority in auto mode; request mobile/drone_still explicitly when
     # distinguishing devices with identical dimensions.
-    drone_still: {width: 4096, height: 3072, projection: pinhole, min_frames: 20, max_frames: 30, resolution_range: {min_short_edge: 1, max_short_edge: 2100, max_long_edge: 3500}}
-    mobile: {width: 3000, height: 4000, projection: pinhole, min_frames: 20, max_frames: 30, resolution_range: {min_short_edge: 1, max_short_edge: 2100, max_long_edge: 3500}}
+    drone_still: {width: 4096, height: 3072, projection: pinhole, min_frames: 20, max_frames: 40, resolution_range: {min_short_edge: 1, max_short_edge: 2100, max_long_edge: 3500}}
+    mobile: {width: 3000, height: 4000, projection: pinhole, min_frames: 20, max_frames: 40, resolution_range: {min_short_edge: 1, max_short_edge: 2100, max_long_edge: 3500}}
     mobile_square: {width: 2048, height: 2048, projection: pinhole, min_frames: 4, max_frames: 60}
     mobile_landscape: {width: 1920, height: 1080, projection: pinhole, min_frames: 20, max_frames: 60}
   preserve_original_resolution: true
@@ -83,10 +83,12 @@ correction:
   checkpoints: {combined: ../pano_ai/checkpoints/combined_best.pt,glare: ../pano_ai/checkpoints/glare_best.pt,nadir_zenith: ../pano_ai/checkpoints/nadir_zenith_best.pt,color: ../pano_ai/checkpoints/color_best.pt}
   toggles: {combined: false,glare: false,dots: false,nadir_zenith: false,color: false,sharpen: false}
 ai_pipeline:
-  # Stage 1: trained PanoramaModel refines native RGB with a learned detail head.
-  # Stage 2: enabled correction stages process that panorama.
-  # Requires retraining for the rgb_residual architecture; no classical routing.
-  mode: tiled_neural
+  # Photo input uses one jointly trained camera/fusion/color checkpoint.
+  photo_checkpoint: ../../outputs/joint_training/joint_panorama/joint_panorama_best.pt
+  photo_output_tile: 384
+  mode: joint_photos
+  # Used only by the separate calibrated-session inference module.
+  calibrated_mode: tiled_neural
   learned_views:
     min_confidence: 0.8
     max_displacement: 8.0
@@ -94,6 +96,9 @@ ai_pipeline:
     alignment: {enabled: false, checkpoint: ../pano_ai/checkpoints/alignment_best.pt}
     blending: {enabled: false, checkpoint: ../pano_ai/checkpoints/blending_best.pt}
 inference:
+  # Optional for tiled_neural. Compare the same trained weights on a held-out
+  # capture with this on/off to evaluate overlapping frames with different casts.
+  harmonize_overlaps: false
   use_ema: true
   allow_legacy_checkpoint: false
   checkpoint: ../pano_ai/checkpoints/panorama_native_detail_best.pt

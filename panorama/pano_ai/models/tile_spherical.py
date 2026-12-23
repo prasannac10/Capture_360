@@ -12,6 +12,8 @@ def panorama_contract(detail_mode='features'):
         return PANORAMA_CONTRACT
     if detail_mode == 'rgb_residual':
         return 'panorama_native_rgb_residual_v7'
+    if detail_mode == 'learned_fusion':
+        return 'panorama_learned_view_fusion_v1'
     raise ValueError('Unknown panorama detail mode')
 
 
@@ -82,7 +84,8 @@ def project_camera_pixels(image_size, camera_params, rotations, pano_h, pano_w, 
         world = equirect_dirs(pano_h, pano_w, dev, dtype)
     else:
         top, left, height, width = region
-        lon = ((torch.arange(left, left + width, device=dev, dtype=dtype) + .5) / pano_w - .5) * (2 * math.pi)
+        columns = torch.arange(left, left + width, device=dev).remainder(pano_w).to(dtype)
+        lon = ((columns + .5) / pano_w - .5) * (2 * math.pi)
         rows = torch.arange(top, top + height, device=dev, dtype=dtype).clamp(0, pano_h - 1)
         lat = (.5 - (rows + .5) / pano_h) * math.pi
         lat, lon = torch.meshgrid(lat, lon, indexing='ij')

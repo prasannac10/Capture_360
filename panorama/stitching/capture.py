@@ -14,6 +14,25 @@ CV_BASIS = np.diag([1., -1., -1.])
 IMAGE_SUFFIXES = {'.png', '.jpg', '.jpeg', '.webp', '.tif', '.tiff'}
 
 
+def expand_photo_paths(items):
+    """Expand source photo arguments in order so the first view stays the reference."""
+    from glob import glob
+    paths = []
+    for item in items:
+        path = Path(item)
+        if path.is_dir():
+            candidates = sorted(path.iterdir())
+        elif path.is_file():
+            candidates = [path]
+        else:
+            candidates = [Path(p) for p in sorted(glob(str(item)))]
+        photos = [p.resolve() for p in candidates if p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES]
+        if not photos:
+            raise ValueError(f'No supported photo files found for {item}')
+        paths.extend(photos)
+    return paths
+
+
 @dataclass
 class CameraFrame:
     name: str

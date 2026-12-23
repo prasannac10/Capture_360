@@ -1,45 +1,81 @@
-# Panorama AI: data preparation and training
+# Train the photo-to-panorama model
 
-This is the single guide for preparing data and starting training. Follow steps
-1-5 first; mobile validation and generated examples are optional next steps.
+The Python photo input path accepts overlapping pinhole photos in mixed orientations and returns one **12000 × 6000** equirectangular PNG. The model estimates camera poses across the photo set, refines them with overlapping native pixels, and blends and corrects the result. All trainable weights share one optimizer and one checkpoint. [Interactive architecture](model_architecture.html)
 
-- [Prepare your pairs](#1-list-three-real-scene-pairs-for-the-first-trial)
-- [Start training](#5-start-training)
-- [Mobile validation](#6-add-real-mobile-validation-when-available)
-- [Generate mobile-style examples](#7-optional-automatically-generate-mobile-style-examples)
-- [AWS and S3](#aws-and-s3)
-- [Architecture block diagrams](../ARCHITECTURE_VARIABLE_TILED.md)
-- [Native-detail configuration and checkpoint migration](#native-detail-configuration-and-checkpoint-migration)
-- [Neural regression tests](#regression-evaluation)
-- [T4/H100 timing and GPU profiling](../stitching/TESTING.md#t4-versus-h100-training-benchmark)
+## Train once and run on photos
 
-**The overall pipeline is AI stitching first, then panorama correction.**
-Use the two-stage training workflow below for both models. Steps 1-7 describe
-correction-only training from PTGui-before / corrected-after pairs.
-The optional mobile-example generator is described in step 7. No separate glare,
-ghost, alignment or blending labels are needed for this first workflow.
+Install the dependencies in `panorama/requirements-training.txt`. From the repository root, set `dataset_root` in [joint_panorama.yaml](train/configs/joint_panorama.yaml) to a local dataset or S3 prefix. The default local layout is:
 
-All commands below run in PowerShell from the repository root:
+```text
+outputs/training_bundle/panorama/
+  train/flight_A/images/...
+  train/flight_A/panorama.png
+  val/flight_B/images/...
+  val/flight_B/panorama.png
+```
+
+- Each target must be a genuine upright 12000 × 6000 equirectangular reference, with the seams and color you want to reproduce. The trainer also recognizes `final_panorama.png`, `Edited.jpg`, `Stitched.jpg`, `panorama.jpg` and `final_panorama.jpg`. Prefer a single approved target per scene.
+- A calibrated `capture.json` or supported pose adapter in the scene folder supplies training-only rotations and intrinsics. The target must share the calibration's world frame. With photos and a target alone, align the target so that the first upright photo looks along the center of the panorama with the same up direction. Inputs default to filename order. To identify the reference, add `{"reference_photo":"view_07.jpg"}` to `scene.json`.
+- Keep each physical location in one split. Use the same `source_scene_id` in `scene.json` for variants of the same location. Include actual phone and drone captures in validation. Training additionally draws perspective views with known poses from each reference to supervise geometry.
+
+```powershell
+python -m panorama.pano_ai.train.run_training --config panorama/pano_ai/train/configs/joint_panorama.yaml
+python -m panorama.stitching.interface ai --images "C:\Users\deept\Downloads\Stitch" --output outputs/joint_panorama
+```
+
+The default job writes `outputs/joint_training/joint_panorama/joint_panorama_best.pt`, which the default photo configuration loads. Use `--checkpoint <path>` if you change the job's output location. To continue learning on new data, set `joint_panorama.finetune` in the job to an existing joint checkpoint. Training selects the checkpoint by held-out joint loss.
+
+Both `ai --images` and the default `ai --session` use the joint model. A session manifest supplies filenames. Camera predictions come from the photos. In Python, `model.eval()(photos)` also accepts a sequence of upright, CHW uint8 RGB tensors of different sizes or a sequence of file paths. It returns one CPU uint8 RGBA tensor with shape (6000, 12000, 4).
+
+The first input sets the output coordinate frame. Choose a level horizon photo first for a level output. You can pass explicit paths in that order. Folder inputs use sorted filenames. EXIF orientation is applied to both previews and original pixels. Mixed 1080 × 2400 and 2400 × 1080 photos can belong to the same scene.
+
+### Train in sessions from a shared drive
+
+Keep the training and validation scene folders on the share. For example, set the job's
+`dataset_root` to `'\\nas\captures\training_bundle'` in YAML, with `panorama/train` and
+`panorama/val` underneath it. Set `output_dir` to a local SSD folder for this run.
+From the repository root, repeat the same command for each session.
+
+```powershell
+python -m panorama.pano_ai.train.run_training --config panorama/pano_ai/train/configs/joint_panorama.yaml --scenes-per-session 75
+```
+
+Each invocation trains on up to 75 scenes from the current epoch's shuffled order. It
+reads the scene index from the share and opens the photos and targets as needed.
+`joint_panorama_last.pt` in the job's `joint_panorama` output folder stores the model,
+AdamW state, random generator states, next scene position and training metrics.
+The last group in an epoch can be shorter. Validation runs on the fixed held-out split
+when the full training split is finished. The best validated model is exported as
+`joint_panorama_best.pt`. After an interruption, the next invocation continues from the
+last committed group. Keep the dataset contents and training settings fixed between sessions.
+
+Set `epochs: 1` for one pass over the training scenes. The default is 50 passes. For
+900 **training** scenes, 75 scenes per session gives 12 sessions per epoch. If the 900
+includes validation, count only the training split when calculating the number of sessions.
+Each scene still uses its full set of photos.
+
+### Resolution and quality
+
+The camera encoder compares 36 overview tokens per photo. After two preview-based rotation updates, a third update samples 5 × 5 patches directly from the original grayscale pixels. Each view compares up to six neighbors, using textured, correlated windows within their predicted overlap. The first view anchors the result. The native update shares the fine preview step’s learned damping and step size. The default model has 442,335 trainable parameters.
+
+The joint inference CLI preserves preview-only alignment when loading a v1 joint checkpoint. To use those weights with the native update, set `joint_panorama.finetune` to that checkpoint and train the v2 model in one run.
+
+The 12K renderer projects original pixels at their final coordinates, learns source weights and a bounded local warp of up to three source pixels per axis in overlaps, and limits the final RGB residual to ±0.05 on a 0–1 scale. Adjacent tiles share a two-pixel context and wrap across the longitude boundary. Training combines relative camera and correspondence supervision, photometric reprojection, low-resolution scene coverage and RGB/gradient losses on native-scale overlap crops.
+
+Open `<output>/<scene>/final_panorama.png`. Alpha marks observed pixels. `metadata.json` includes predicted cameras, RGB gains, equator coverage, verified-loop status and matched-feature alignment errors in equatorial pixels at 12K. An unverified render can have double edges. Source coverage, camera translation, moving subjects and capture sharpness limit achievable detail. Compare held-out panoramas at native size before making a quality claim.
+
+## Calibrated-session and restoration workflows
+
+The following sections document the separate compatibility tools for calibrated sessions, previous checkpoints, and correction-only datasets. The joint training job above uses the photo set and its final reference.
 
 ```powershell
 Set-Location C:\AI_Projects\Capture_360
 $trainPython = '.\.venv-ai-tests\Scripts\python.exe'
 ```
 
-This existing environment was tested on CPU. On another machine, create/install
-a suitable environment and set `$trainPython` to its Python executable. Install
-dependencies with `& $trainPython -m pip install -r panorama/requirements-training.txt`.
-The training requirements include the shared `../requirements.txt`; optional
-metrics/export/HDR packages are isolated in `../requirements-optional.txt`.
-Source-preserving inference saves initial and final panoramas as PNG and lossless
-8-bit RGB TIFF. TIFF output does not imply HDR support.
+### Older two-stage training job
 
-For AWS GPU training, configure a compatible CUDA-enabled PyTorch environment
-before running the same workflow; the local CPU test does not verify that setup.
-
-## Train AI stitching followed by correction
-
-The shared config selects `ai_pipeline.mode: tiled_neural`. `PanoramaModel`
+This legacy job emits a calibrated configuration with `ai_pipeline.mode: tiled_neural`. `PanoramaModel`
 stitches calibrated source frames into an initial RGB panorama; the correction
 pipeline processes that output next. Both stages need trained checkpoints.
 
@@ -185,6 +221,34 @@ can expose tonal or geometric seams; residual cleanup must be trained on reviewe
 aligned targets. Preserve native pixels and calibrated intrinsics rather than
 pre-upscaling or heavily sharpening inputs. Compare trained results using identical
 held-out 12K crops before claiming improved sharpness or seam quality.
+
+## Comparing seam blending and color with a trained checkpoint
+
+For calibrated drone or phone captures, run the tiled neural stitcher twice on
+the same held-out scene. Use the configuration that matches your checkpoint.
+
+```powershell
+python -m panorama.stitching.interface --config $config ai --session $scene --checkpoint $checkpoint --output outputs/baseline --no-harmonize-overlaps
+python -m panorama.stitching.interface --config $config ai --session $scene --checkpoint $checkpoint --output outputs/harmonized --harmonize-overlaps
+```
+
+The second run estimates relative red/green and blue/green gains from calibrated
+overlaps. Dark and clipped preview pixels are excluded. Each channel adjustment
+is limited to 0.8–1.25 before applying the configured exposure compensation.
+Frames with no reliable connections keep their original white balance. Both the
+encoder and native RGB sampler use the same gains. In native RGB mode, the sampler
+also feathers fine detail where the projected views agree and keeps one view's
+detail at high-disagreement edges. The inference option defaults to off and
+can also be set with `inference.harmonize_overlaps` in YAML.
+
+Compare the two `initial_panorama.png` files before any learned restoration.
+Inspect sky gradients, rooflines and the left/right join at native scale.
+`metadata.json` records the selected mode, final per-frame RGB gains and residual
+overlap errors. With an aligned reference, run `train.diagnose_seams` using the
+same harmonization flag and `--region TOP LEFT HEIGHT WIDTH` for each prediction.
+A crop can extend past the right edge to inspect both sides of the 360° join.
+Use the seam-band RGB and gradient errors alongside the crops. A doubled edge
+that persists after color matching points to an alignment or motion problem.
 
 ## Native-detail configuration and checkpoint migration
 
@@ -672,7 +736,7 @@ then runs explicitly enabled restoration stages. With learned heads disabled it
 uses geometric projection and graph-cut/multiband composition. It does not load
 the legacy panorama decoder checkpoint in this mode.
 
-The default `ai_pipeline.mode: tiled_neural` runs the learned stitching model
+The calibrated-session setting `ai_pipeline.mode: tiled_neural` runs the learned stitching model
 with `model.detail.mode: rgb_residual` first and correction second. Its checkpoint
 contract is `panorama_native_rgb_residual_v7`. The explicit feature-only detail
 mode retains `panorama_exposure_blending_v4`. Architecture/residual-scale
@@ -872,10 +936,11 @@ synthetic execution checks, not a full-size GPU benchmark or real-scene quality
 study. Compare trained 12K outputs against aligned references and the explicit
 v4 feature-only baseline at identical dimensions.
 
-Only the alternative `source_preserving` and calibrated classical composition
-routes cap working width at 4096 and upscale larger outputs. The default native
-neural detail path samples source RGB directly at requested output coordinates.
-Larger output dimensions alone cannot restore fine detail or motion blur.
+The AI `source_preserving` and pose-calibrated composition routes still cap
+working width at 4096 and can upscale larger outputs; they are not the
+no-enlargement route described below. The default native neural detail path
+samples source RGB directly at requested output coordinates. Larger output
+dimensions alone cannot restore fine detail or motion blur.
 
 
 ## Complete separate-model execution test
@@ -952,7 +1017,7 @@ python -m panorama.pano_ai.data.prepare_native --scene "C:/data/raw/scene_0001" 
 
 This new command decodes DNGs with `half_size=False`, no automatic orientation
 rotation, camera white balance and no automatic brightness. It saves full-size
-full-resolution 8-bit sRGB JPEGs (quality 100, 4:4:4; JPEG compression remains lossy), copies the original 12000?6000 `Stitched.jpg` without
+full-resolution 8-bit sRGB JPEGs (quality 100, 4:4:4; JPEG compression remains lossy), copies the original 12000×6000 `Stitched.jpg` without
 resizing, retains `Panorama.pts`, and never deletes source DNGs. Output must be a
 new directory. `Edited.jpg` is not used. A failed preparation may leave partial
 output; use a new directory on retry.
@@ -975,7 +1040,7 @@ select one source version per frame.
 
 ## Seam-focused preparation and next training run
 
-Keep the configured 12000?6000 output and genuine target dimensions, and retain
+Keep the configured 12000×6000 output and genuine target dimensions, and retain
 `rgb_residual`. The v7 photometric base is unchanged. New training samples actual
 source ownership boundaries rather than general disagreement; a four-pixel band
 around adjacent observed source changes defines the seam mask. Missing coverage
@@ -1018,3 +1083,43 @@ Packaging preserves checkpoint provenance and prevents site leakage. Keep combin
 disabled during stitcher evaluation. Enable the chosen correction checkpoint only
 after comparing held-out initial versus corrected outputs. Missing sky still
 requires separately validated filling or additional capture coverage.
+
+## Experimental unordered photo-set model
+
+For a direct raw-photo-set-to-panorama experiment, the `train_photo_set` path
+accepts unordered photos and a reviewed final equirectangular target. It does
+not require per-image camera poses or calibration. Arrange scenes as:
+
+```text
+photo_sets/
+  train/scene_0001/
+    images/*.jpg
+    panorama.png
+    scene.json             # optional: {"source_scene_id":"physical_location_1"}
+  val/scene_0101/
+    images/*.jpg
+    panorama.png
+```
+
+`scene_id` defaults to the directory name. Use `source_scene_id` when multiple
+captures represent the same physical location; a physical location must occur
+in only one split. Targets must be full-sphere 2:1 panoramas, and the default
+input frame count is 30–40. The model is permutation invariant and trains
+directly from all scene photos to the final panorama:
+
+```powershell
+python -m panorama.pano_ai.train.train_photo_set train --train C:\data\photo_sets\train --val C:\data\photo_sets\val --out outputs\photo_set_run --epochs 50 --image-size 256 --output-height 256
+python -m panorama.pano_ai.train.train_photo_set infer --checkpoint outputs\photo_set_run\photo_set_best.pt --output outputs\prediction.png C:\data\scene\images\*.jpg
+```
+
+This is an **experimental low-resolution baseline**, not a production panorama
+generator. It learns image placement implicitly; it does not explicitly
+estimate camera poses, correspondences, or coverage. Its default 256x512
+prediction does not contain enough information for a 12000x6000 deliverable,
+so inference deliberately does not offer an upscaled-output option. Good
+training loss or synthetic tests do not establish that it stitches unseen real
+scenes correctly.
+
+### High-resolution photo output
+
+For the photo-only 12K path, use the joint training and inference commands at the top of this guide.
