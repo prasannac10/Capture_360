@@ -7,7 +7,8 @@ import torch
 from PIL import Image
 from torch.utils.data import Dataset
 from .tiling import tile_specs
-from .exposure import estimate_exposure, exposure_settings, apply_exposure
+from .source_image import read_rgb
+from .exposure import estimate_exposure, exposure_settings, apply_exposure, frame_gain
 
 
 class VariableTilePanoramaDataset(Dataset):
@@ -23,6 +24,8 @@ class VariableTilePanoramaDataset(Dataset):
         input_config=None,
         profile='auto',
         exposure_config=None,
+        match_white_balance=False,
+        capture=None,
     ):
         self.root = Path(root)
         self.has_gt = has_gt
@@ -34,10 +37,12 @@ class VariableTilePanoramaDataset(Dataset):
         self.input_config, self.profile = input_config, profile
         self.exposure_config = exposure_settings(exposure_config if exposure_config is not None
                                                 else (input_config or {}).get('exposure_compensation'))
+        self.match_white_balance = match_white_balance
+        self.capture = capture
         self._exposure_cache = {}
         if not self.root.exists():
             raise FileNotFoundError(self.root)
-        self.scenes = sorted(
+        self.scenes = [capture.root] if capture is not None else sorted(
             p for p in self.root.iterdir() if p.is_dir() and ((p / "images").is_dir() or (p / 'capture.json').is_file())
         )
         if not self.scenes:
@@ -49,7 +54,8 @@ class VariableTilePanoramaDataset(Dataset):
     def __getitem__(self, idx):
         scene = self.scenes[idx]
         from panorama.stitching.capture import load_capture, CV_BASIS
-        capture = load_capture(scene)
+        capture = self.capture if self.capture is not None else load_capture(scene)
+        upright = capture.source.endswith('_exif_upright')
         files = [capture.image_path(frame) for frame in capture.frames]
         n = len(files)
         if self.input_config is None and not self.min_frames <= n <= self.max_frames:
@@ -59,6 +65,8 @@ class VariableTilePanoramaDataset(Dataset):
         for p, frame in zip(files, capture.frames):
             with Image.open(p) as image:
                 w, h = image.size
+                if upright and image.getexif().get(274) in (5, 6, 7, 8):
+                    w, h = h, w
             if (w, h) != (frame.width, frame.height):
                 raise ValueError(f'{p}: pixels must match calibration dimensions')
             ss = tile_specs(h, w, self.tile_size, self.overlap)
@@ -88,6 +96,7 @@ class VariableTilePanoramaDataset(Dataset):
             "translations": torch.tensor(np.array(translations), dtype=torch.float32),
             "depth": depths,
             "capture": capture,
+            "upright": upright,
             "scene": scene.name,
         }
         # Reuse per-scene photometry across epochs, invalidating on source or calibration edits.
@@ -95,7 +104,8 @@ class VariableTilePanoramaDataset(Dataset):
                        out['camera_params'].numpy().tobytes(), poses.numpy().tobytes())
         cached = self._exposure_cache.get(str(scene))
         if cached is None or cached[0] != fingerprint:
-            cached = (fingerprint, estimate_exposure(out, self.exposure_config))
+            cached = (fingerprint, estimate_exposure(out, self.exposure_config,
+                                                     match_white_balance=self.match_white_balance))
             self._exposure_cache[str(scene)] = cached
         out['exposure'] = cached[1]
         if self.has_gt:
@@ -117,12 +127,13 @@ class VariableTilePanoramaDataset(Dataset):
 def iter_tile_batches(sample, tile_size=1024, overlap=128, batch_size=4):
     for fi, path in enumerate(sample["frame_paths"]):
         specs = sample["tile_specs"][fi]
+        gain = frame_gain(sample, fi)
         for st in range(0, len(specs), batch_size):
             chosen = specs[st : st + batch_size]
             tiles = []
-            with Image.open(path) as im:
+            with read_rgb(path, upright=sample.get('upright', False)) as im:
                 for x, y, w, h in chosen:
-                    crop = im.convert("RGB").crop((x, y, x + w, y + h))
+                    crop = im.crop((x, y, x + w, y + h))
                     ph = tile_size - h
                     pw = tile_size - w
                     if ph or pw:
@@ -131,7 +142,6 @@ def iter_tile_batches(sample, tile_size=1024, overlap=128, batch_size=4):
                         arr = np.pad(arr, ((0, ph), (0, pw), (0, 0)), mode=mode)
                         crop = Image.fromarray(arr)
                     rgb = np.array(crop, dtype=np.float32, copy=True) / 255.
-                    gain = sample.get('exposure', {}).get('gains', [1.] * len(sample['frame_paths']))[fi]
                     rgb = apply_exposure(rgb, gain)
                     tiles.append(torch.from_numpy(rgb).permute(2, 0, 1))
             yield fi, torch.stack(tiles), torch.tensor(

@@ -52,13 +52,24 @@ def _classical(args: argparse.Namespace) -> None:
 
 
 def _ai(args: argparse.Namespace) -> None:
+    if args.images:
+        from .capture import expand_photo_paths
+        inputs = expand_photo_paths(args.images)
+    else:
+        inputs = Path(args.session)
+    options = {}
+    if args.session and args.harmonize_overlaps is not None:
+        options['harmonize_overlaps'] = args.harmonize_overlaps
+    elif args.harmonize_overlaps is not None:
+        raise ValueError('The joint camera and fusion model learns overlap color internally')
     output = stitch(
-        Path(args.session),
+        inputs,
         args.output,
         config_path=args.config,
         profile=args.profile,
         engine="ai",
         checkpoint=args.checkpoint,
+        **options,
     )
     print(f"AI panorama output directory: {Path(output).resolve()}")
 
@@ -95,13 +106,14 @@ def build_parser() -> argparse.ArgumentParser:
     classical.add_argument("--poses", help="ARCore poses for spherical stitching; auto-detected as ar_poses.jsonl when inputs share a folder.")
 
     ai = subparsers.add_parser(
-        "ai", help="Stitch a Capture360 session with the tiled AI model."
+        "ai", help="Generate a 12000 x 6000 panorama from photos or a session."
     )
-    ai.add_argument(
+    source = ai.add_mutually_exclusive_group(required=True)
+    source.add_argument(
         "--session",
-        required=True,
-        help="Session directory containing images/, poses.pt, and camera.json.",
+        help="Capture folder with images/ or a session manifest listing the source photos.",
     )
+    source.add_argument("--images", nargs="+", help="Original pinhole photos, a folder of photos, or globs.")
     ai.add_argument(
         "--output",
         required=True,
@@ -109,7 +121,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ai.add_argument(
         "--checkpoint",
-        help="Optional tiled-model checkpoint path; otherwise inference.checkpoint is used.",
+        help="Joint panorama checkpoint. Defaults to ai_pipeline.photo_checkpoint.",
+    )
+    ai.add_argument(
+        "--harmonize-overlaps", action=argparse.BooleanOptionalAction, default=None,
+        help="Legacy calibrated-session option. The joint model learns its color adjustments.",
     )
     ai.add_argument(
         "--profile",

@@ -1,7 +1,7 @@
 """Bounded exposure matching from corresponding calibrated overlap pixels.
 
-No reference panorama is used. Estimate one linear-light gain per frame, keeping
-color ratios intact. Unconnected/unreliable views retain unity gain.
+Estimate exposure and optional relative white balance in linear light.
+Unconnected views retain unity gain.
 """
 import math
 
@@ -11,6 +11,7 @@ import torch
 from PIL import Image
 
 from ..models.tile_spherical import project_camera_pixels
+from .source_image import read_rgb
 
 
 DEFAULTS = dict(enabled=True, preview_width=512, min_overlap=64, max_gain=2.0,
@@ -32,6 +33,12 @@ def exposure_settings(config=None):
     return values
 
 
+def stitcher_exposure(input_config, detail_mode):
+    if detail_mode == 'learned_fusion':
+        return exposure_settings({'enabled': False})
+    return exposure_settings(input_config.get('exposure_compensation'))
+
+
 def srgb_to_linear(value):
     return np.where(value <= .04045, value / 12.92, ((value + .055) / 1.055) ** 2.4)
 
@@ -42,10 +49,17 @@ def linear_to_srgb(value):
 
 
 def apply_exposure(rgb, gain):
-    """RGB float pixels in [0,1]; keep unity exactly unchanged."""
-    if gain == 1.0:
+    """Apply a scalar or RGB gain to channels-last sRGB pixels."""
+    gain = np.asarray(gain, dtype=np.float32)
+    if np.all(gain == 1.0):
         return rgb
     return linear_to_srgb(srgb_to_linear(rgb) * gain).astype(np.float32)
+
+
+def frame_gain(sample, index):
+    exposure = sample.get('exposure', {})
+    gains = exposure.get('rgb_gains', exposure.get('gains'))
+    return 1. if gains is None else gains[index]
 
 
 def solve_overlap_gains(luminance, valid, settings=None):
@@ -110,17 +124,19 @@ def solve_overlap_gains(luminance, valid, settings=None):
                                mean_log_error_after=float(np.mean(after)) if after else None)
 
 
-def estimate_exposure(sample, settings=None):
+def estimate_exposure(sample, settings=None, *, match_white_balance=False):
     cfg = exposure_settings(settings)
-    if not cfg['enabled']:
+    if not isinstance(match_white_balance, bool):
+        raise ValueError('match_white_balance must be a boolean')
+    if not cfg['enabled'] and not match_white_balance:
         return dict(enabled=False, gains=[1.] * len(sample['frame_paths']), overlap_pairs=0)
     width = cfg['preview_width']
-    luminance, masks = [], []
+    luminance, masks, previews = [], [], []
+    luma_weights = np.array([.2126, .7152, .0722], np.float32)
     with torch.no_grad():
         # Project one camera at a time to bound memory for large capture sets.
         for index, path in enumerate(sample['frame_paths']):
-            with Image.open(path) as image:
-                image = image.convert('RGB')
+            with read_rgb(path, upright=sample.get('upright', False)) as image:
                 original_w, original_h = image.size
                 image.thumbnail((width, width), Image.Resampling.LANCZOS)
                 rgb = np.asarray(image, dtype=np.float32) / 255.
@@ -133,8 +149,33 @@ def estimate_exposure(sample, settings=None):
             my = ((v[0, 0].numpy() + .5) * h / original_h - .5).astype(np.float32)
             projected = cv2.remap(rgb, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
             linear = srgb_to_linear(projected)
-            luminance.append(linear @ np.array([.2126, .7152, .0722], np.float32))
+            if match_white_balance:
+                previews.append(linear)
+            else:
+                luminance.append(linear @ luma_weights)
             masks.append(valid[0, 0].numpy() & (edge[0, 0, 0].numpy() > .2)
                          & (projected.min(-1) > .03) & (projected.max(-1) < .97))
-    gains, report = solve_overlap_gains(luminance, masks, cfg)
-    return dict(enabled=True, gains=gains, **report)
+    report = {}
+    if match_white_balance:
+        # Ratios to green cancel exposure. Balance each connected group around
+        # its own lighting, so a consistently warm scene stays warm.
+        chroma_gains = np.ones((len(previews), 3), dtype=np.float32)
+        chroma_report = {}
+        for channel, name in ((0, 'red_green'), (2, 'blue_green')):
+            ratios = [rgb[..., channel] / np.maximum(rgb[..., 1], 1e-8) for rgb in previews]
+            gains, chroma_report[name] = solve_overlap_gains(ratios, masks, dict(cfg, max_gain=1.25))
+            chroma_gains[:, channel] = gains
+        report['white_balance'] = chroma_report
+        # Solve brightness on the balanced previews to avoid counting a cast
+        # as an exposure change as well.
+        if cfg['enabled']:
+            luminance = [rgb @ (gain * luma_weights) for rgb, gain in zip(previews, chroma_gains)]
+    if cfg['enabled']:
+        gains, exposure_report = solve_overlap_gains(luminance, masks, cfg)
+        report.update(exposure_report)
+    else:
+        gains = [1.] * len(previews)
+        report['overlap_pairs'] = 0
+    if match_white_balance:
+        report['rgb_gains'] = (chroma_gains * np.asarray(gains)[:, None]).tolist()
+    return dict(enabled=cfg['enabled'], gains=gains, **report)

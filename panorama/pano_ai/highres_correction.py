@@ -104,30 +104,41 @@ def validate_mask(mask, shape):
     return mask
 
 
-def _apply_context_tiled(image, model, tile_size, overlap, device):
-    """Discard context halos and keep every tile on the same pooling lattice."""
+def _context_predictions(image, model, core, step, device):
+    """Predict native-resolution tile interiors on the panorama's global pooling lattice."""
     height, width = image.shape[:2]
     lattice = int(model.lattice_multiple)
     halo = int(model.inference_halo)
     halo = ((halo + lattice - 1) // lattice) * lattice
+    for y in range(0, height, step):
+        for x in range(0, width, step):
+            ch, cw = min(core, height-y), min(core, width-x)
+            ph = ((ch + 2 * halo + lattice - 1) // lattice) * lattice
+            pw = ((cw + 2 * halo + lattice - 1) // lattice) * lattice
+            rows = np.arange(y-halo, y-halo+ph).clip(0, height-1)
+            columns = np.arange(x-halo, x-halo+pw) % width
+            patch = np.ascontiguousarray(image[rows[:, None], columns[None, :]])
+            tensor = torch.from_numpy(patch).permute(2, 0, 1)[None].to(device, torch.float32)
+            if patch.dtype == np.uint8:
+                tensor.div_(255)
+            with torch.inference_mode():
+                pred = model(tensor)[0, :, halo:halo+ch, halo:halo+cw]
+                pixels = pred.cpu().permute(1, 2, 0).numpy().clip(0, 1)
+            yield y, x, pixels
+
+
+def _apply_context_tiled(image, model, tile_size, overlap, device):
+    height, width = image.shape[:2]
+    lattice = int(model.lattice_multiple)
     step = max(lattice, ((tile_size - overlap) // lattice) * lattice)
     output = np.zeros(image.shape, np.float32)
     weights = np.zeros((height, width, 1), np.float32)
     window = np.maximum(cv2.createHanningWindow((tile_size, tile_size), cv2.CV_32F), 1e-3)[..., None]
-    with torch.inference_mode():
-        for y in range(0, height, step):
-            for x in range(0, width, step):
-                ch, cw = min(tile_size, height-y), min(tile_size, width-x)
-                ph = ((ch + 2 * halo + lattice - 1) // lattice) * lattice
-                pw = ((cw + 2 * halo + lattice - 1) // lattice) * lattice
-                rows = np.arange(y-halo, y-halo+ph).clip(0, height-1)
-                columns = np.arange(x-halo, x-halo+pw) % width
-                patch = np.ascontiguousarray(image[rows[:, None], columns[None, :]])
-                pred = model(_tensor(patch).to(device))[0, :, halo:halo+ch, halo:halo+cw]
-                pixels = pred.cpu().permute(1, 2, 0).numpy().clip(0, 1) * 255
-                weight = window[:ch, :cw]
-                output[y:y+ch, x:x+cw] += pixels * weight
-                weights[y:y+ch, x:x+cw] += weight
+    for y, x, pixels in _context_predictions(image, model, tile_size, step, device):
+        ch, cw = pixels.shape[:2]
+        weight = window[:ch, :cw]
+        output[y:y+ch, x:x+cw] += pixels * 255 * weight
+        weights[y:y+ch, x:x+cw] += weight
     return np.rint(output / weights.clip(1e-6)).clip(0, 255).astype(np.uint8)
 
 
@@ -172,6 +183,10 @@ class HighResolutionCorrectionPipeline:
         self.config = config
         self.config_path = Path(config_path).resolve()
         self.device = torch.device(device)
+        self.max_channel_change = config.get('correction', {}).get('max_channel_change')
+        if self.max_channel_change is not None and (
+                type(self.max_channel_change) is not int or not 0 <= self.max_channel_change <= 255):
+            raise ValueError('correction.max_channel_change must be an integer from 0 to 255')
         self.toggles = {
             **config.get("correction", {}).get("toggles", {}),
             **config.get("advanced_corrections", {}).get("toggles", {}),
@@ -224,6 +239,25 @@ class HighResolutionCorrectionPipeline:
                 model.load_state_dict(weights if weights is not None else state.get('model', state), strict=True)
             self.models[name] = model.eval()
 
+    def finish_learned_panorama(self, image, coverage, tile_size):
+        """Pass the float stitch directly to the v2 correction network and quantize at export."""
+        model = self.models['combined']
+        lattice = model.lattice_multiple
+        core = max(lattice, (tile_size // lattice) * lattice)
+        output = np.empty(image.shape, dtype=np.uint8)
+        for y, x, pixels in _context_predictions(image, model, core, core, self.device):
+            h, w = pixels.shape[:2]
+            original = image[y:y+h, x:x+w]
+            if self.max_channel_change is not None:
+                bound = self.max_channel_change / 255.
+                pixels = np.clip(pixels, original - bound, original + bound)
+            pixels = np.where(coverage[y:y+h, x:x+w, None], pixels, original)
+            output[y:y+h, x:x+w] = np.rint(pixels * 255).astype(np.uint8)
+        report = {'applied_stages': ['combined']}
+        if self.max_channel_change is not None:
+            report['max_channel_change'] = self.max_channel_change
+        return output, report
+
     def run(
         self,
         image: np.ndarray,
@@ -233,7 +267,7 @@ class HighResolutionCorrectionPipeline:
         auxiliary: dict[str, np.ndarray] | None = None,
         output_dir: str | Path | None = None,
         defect_masks: dict[str, np.ndarray] | None = None,
-    ) -> tuple[np.ndarray, dict[str, list[str]]]:
+    ) -> tuple[np.ndarray, dict[str, Any]]:
         auxiliary = auxiliary or {}
         defects = defect_masks or {}
         if 'glare' in self.models:
@@ -267,6 +301,18 @@ class HighResolutionCorrectionPipeline:
                 output, self.models[name], tile_size, overlap, self.device, stage_mask,
                 mask_as_input=bool(getattr(self.models[name], 'mask_channels', 0))
             )
+            if name == 'combined' and self.max_channel_change is not None:
+                # Bound the finishing edit in 8-bit units. Process strips so
+                # a 12K render does not need two additional full float canvases.
+                for y in range(0, len(image), 128):
+                    original = image[y:y+128]
+                    candidate = output[y:y+128]
+                    delta = np.subtract(candidate, original, dtype=np.int16)
+                    np.clip(delta, -self.max_channel_change, self.max_channel_change, out=delta)
+                    candidate[:] = original + delta
+                    if 'missing_coverage' in defects:
+                        missing = defects['missing_coverage'][y:y+128] > 0
+                        candidate[missing] = original[missing]
             applied.append(name)
             save_stage(f"{len(applied):02d}_{name}", output)
         if (
@@ -290,4 +336,7 @@ class HighResolutionCorrectionPipeline:
             output = unsharp_mask(output)
             applied.append("sharpen")
             save_stage(f"{len(applied):02d}_sharpen", output)
-        return output, {"applied_stages": applied}
+        report = {"applied_stages": applied}
+        if 'combined' in applied and self.max_channel_change is not None:
+            report['max_channel_change'] = self.max_channel_change
+        return output, report

@@ -71,6 +71,8 @@ def stitch_fisheye_files(
 
 def stitch_perspective_files(image_paths, output_path, output_size):
     """Feature-based OpenCV stitcher for drone and phone pinhole frames."""
+    if len(output_size) != 2 or min(output_size) <= 0:
+        raise ValueError('output_size must contain positive width and height')
     frames = [cv2.imread(str(p)) for p in image_paths]
     if len(frames) < 2 or any(frame is None for frame in frames):
         raise ValueError("Could not read at least two perspective images")
@@ -98,32 +100,23 @@ def stitch_perspective_files(image_paths, output_path, output_size):
             "Need at least two feature-rich images to stitch; check for blank, "
             "blurred, or corrupt source frames."
         )
-    # A phone sweep commonly contains many near-duplicate frames.  Pairwise
-    # matching scales quadratically, so retain evenly spaced coverage rather
-    # than making a 42+ image set impractically slow.
-    max_stitch_frames = 24
-    if len(usable) > max_stitch_frames:
-        indices = np.linspace(0, len(usable) - 1, max_stitch_frames).round().astype(int)
-        usable = [usable[index] for index in indices]
-        LOGGER.warning(
-            "Using %d evenly spaced frames from %d usable inputs for mobile stitching",
-            len(usable),
-            len(frames) - len(skipped),
-        )
     stitcher = (
         cv2.Stitcher_create(cv2.Stitcher_PANORAMA)
         if hasattr(cv2, "Stitcher_create")
         else cv2.Stitcher.create(cv2.Stitcher.PANORAMA)
     )
-    # Registration and seam estimation do not benefit from full-HD input.
-    # Final output is resized after OpenCV's compositing stage below.
+    # Registration and seam estimation do not benefit from full-resolution
+    # inputs. Keep OpenCV's original-resolution compositing so the panorama
+    # uses captured detail rather than a requested output-size upscale.
     stitcher.setRegistrationResol(0.3)
     stitcher.setSeamEstimationResol(0.1)
-    stitcher.setCompositingResol(6.0)
+    stitcher.setCompositingResol(-1)
     status, panorama = stitcher.stitch(usable)
     if status != cv2.Stitcher_OK:
         raise RuntimeError(f"OpenCV perspective stitching failed (status={status})")
-    panorama = cv2.resize(panorama, output_size, interpolation=cv2.INTER_LANCZOS4)
+    scale = min(1., output_size[0] / panorama.shape[1], output_size[1] / panorama.shape[0])
+    if scale < 1.:
+        panorama = cv2.resize(panorama, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
     if not cv2.imwrite(str(output_path), panorama):
         raise OSError(f"Could not write panorama: {output_path}")
     return panorama

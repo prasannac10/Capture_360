@@ -1,4 +1,4 @@
-"""Run the separately supervised stages from one local or S3 dataset root."""
+"""Train the joint photo panorama model or an explicitly configured legacy job."""
 import argparse
 import copy
 import json
@@ -9,10 +9,10 @@ import torch
 import yaml
 from ..data.storage import materialize_dataset
 
-TASKS = ('panorama', 'alignment', 'blending', 'glare', 'nadir_zenith', 'ghost_removal', 'color', 'combined')
+TASKS = ('joint_panorama', 'panorama', 'alignment', 'blending', 'glare', 'nadir_zenith', 'ghost_removal', 'color', 'combined')
 
 
-def run(config_path):
+def run(config_path, *, scenes_per_session=None):
     config_path = Path(config_path).resolve()
     job = yaml.safe_load(config_path.read_text(encoding='utf-8'))
     base = config_path.parent
@@ -26,9 +26,11 @@ def run(config_path):
     data = materialize_dataset(job['dataset_root'], local(job.get('cache_dir', 'dataset_cache')), base)
     output = local(job['output_dir'])
     output.mkdir(parents=True, exist_ok=True)
-    tasks = job.get('tasks', ['combined'])
+    tasks = job.get('tasks', ['joint_panorama'])
     if not tasks or len(set(tasks)) != len(tasks) or set(tasks) - set(TASKS):
         raise ValueError('Specify distinct supported training tasks')
+    if scenes_per_session is not None and 'joint_panorama' not in tasks:
+        raise ValueError('--scenes-per-session requires a joint_panorama job')
     shared = yaml.safe_load(local(job['pipeline_config']).read_text(encoding='utf-8'))
     report = dict(dataset_root=job['dataset_root'], local_dataset=str(data), seed=seed,
                   torch_version=str(torch.__version__), device='cuda' if torch.cuda.is_available() else 'cpu', tasks={})
@@ -42,9 +44,31 @@ def run(config_path):
             raise ValueError('Training epochs must be positive')
         task_out = output / task
         task_out.mkdir(parents=True, exist_ok=True)
-        if task == 'panorama':
+        if task == 'joint_panorama':
+            from .train_joint import fit
+            settings = dict(options)
+            settings.pop('epochs', None)
+            if scenes_per_session is not None:
+                settings['scenes_per_session'] = scenes_per_session
+            if 'size' in settings:
+                raise ValueError('The joint training job requires 12000 x 6000 native reference panoramas')
+            if settings.get('finetune'):
+                settings['finetune'] = local(settings['finetune'])
+            checkpoint = fit(data/'panorama'/'train', data/'panorama'/'val', task_out,
+                             epochs=epochs, seed=job.get('seed', 42), **settings)
+            if checkpoint.name == 'joint_panorama_last.pt':
+                progress = torch.load(checkpoint, map_location='cpu', weights_only=True)
+                report['tasks'][task] = dict(status='session_saved', checkpoint=str(checkpoint),
+                    next_epoch=progress['next_epoch'], scenes_done_in_epoch=progress['next_scene'],
+                    train_scenes_per_epoch=progress['train_scene_count'],
+                    completed_epochs=len(progress['history']))
+                (output / 'training_report.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
+                return report
+        elif task == 'panorama':
             from ..train_tiled import main
             config = copy.deepcopy(shared)
+            if config.get('ai_pipeline', {}).get('mode') == 'joint_photos':
+                config['ai_pipeline']['mode'] = config['ai_pipeline']['calibrated_mode']
             config['model'].update(options.get('model', {}))
             config['training'].update(options.get('training', {}))
             config['training'].update(training_data=str(data / 'panorama' / 'train'),
@@ -55,6 +79,10 @@ def run(config_path):
                 config['loss'] = options['loss']
             if 'input' in options:
                 config['input'] = options['input']
+            if config['model'].get('detail', {}).get('mode') == 'learned_fusion':
+                # The emitted YAML also serves as the deployment config.
+                config['input']['exposure_compensation'] = {'enabled': False}
+                config['inference']['checkpoint'] = config['training']['best_model_name']
             written = task_out / 'training.yaml'
             written.write_text(yaml.safe_dump(config), encoding='utf-8')
             main(['--config', str(written)])
@@ -108,9 +136,12 @@ def run(config_path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--config', required=True)
+    parser.add_argument('--config', default=Path(__file__).with_name('configs') / 'joint_panorama.yaml')
+    parser.add_argument('--scenes-per-session', type=int,
+                        help='Train up to this many joint training scenes, save progress and exit. '
+                             'Run the same command again to continue.')
     args = parser.parse_args()
-    print(json.dumps(run(args.config), indent=2))
+    print(json.dumps(run(args.config, scenes_per_session=args.scenes_per_session), indent=2))
 
 
 if __name__ == '__main__':

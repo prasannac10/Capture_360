@@ -1,10 +1,10 @@
 # Capture360 panorama architecture
 
-The primary workflow runs a trained **AI stitching model** first, followed by
-the **correction pipeline**. AI stitching consumes calibrated source images and
-produces an initial panorama; combined correction consumes that panorama as RGB
-tiles. The two models require separate supervision and checkpoints. The neural
-stitcher still needs held-out quality validation before production use.
+The photo-only model learns camera estimation, overlap alignment, color and seam blending in one training run. It renders original RGB at 12000 × 6000 using a shared camera solution across all output tiles. [Explore the joint model layers](pano_ai/model_architecture.html)
+
+## Calibrated session architecture
+
+The diagrams below cover the older calibrated session workflow.
 
 See [the training guide](pano_ai/README.md) for data preparation and commands.
 Diagrams below use Mermaid; open Markdown preview in a renderer with Mermaid support.
@@ -12,7 +12,7 @@ Solid arrows carry data; dotted arrows supply configuration, weights or supervis
 
 ## 1. Neural stitching with native RGB detail
 
-The checked-in route is `stitching.engine: ai`, `ai_pipeline.mode: tiled_neural`,
+The legacy calibrated route uses `stitching.engine: ai`, `ai_pipeline.mode: tiled_neural`,
 and `model.detail.mode: rgb_residual`. It uses [PanoramaModel](pano_ai/models/panorama_model.py)
 and [NativeRGBSource](pano_ai/data/native_rgb.py); it does not invoke a classical
 RGB stitcher. Batch size is one scene, with a variable number of source tiles.

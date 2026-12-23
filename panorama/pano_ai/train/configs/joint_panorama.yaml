@@ -1,0 +1,13 @@
+dataset_root: ../../../../outputs/training_bundle
+output_dir: ../../../../outputs/joint_training
+pipeline_config: ../../../stitching/config.yaml
+tasks: [joint_panorama]
+epochs: 50
+seed: 42
+cpu_threads: 4
+joint_panorama:
+  dim: 96
+  preview_edge: 320
+  crop: 256
+  crops: 3
+  lr: 0.0002

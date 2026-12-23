@@ -38,7 +38,7 @@ def stitch(
     """Run the configured stitching implementation.
 
     ``classical`` expects an iterable of image paths. ``ai`` expects a Capture360
-    session directory (containing ``images/``, ``poses.pt``, and ``camera.json``).
+    session directory or photos for the joint 12K model.
     """
     config = load_config(config_path)
     selected_engine = engine or config["stitching"]["engine"]
@@ -146,11 +146,30 @@ def stitch(
         )
         return corrected
 
-    from panorama.pano_ai.tiled_inference import run_tiled_inference
-
-    if not isinstance(inputs, (str, Path)):
-        raise TypeError("AI stitching requires a Capture360 session directory")
-    # Tiled inference reads the native source frames and their camera.json.
-    return run_tiled_inference(
-        inputs, config["_config_path"], output_path, profile=profile, **kwargs
-    )
+    cfg = config.get('ai_pipeline', {})
+    if isinstance(inputs, (str, Path)):
+        folder = Path(inputs)
+        calibrated = any((folder / name).is_file() for name in
+                         ('capture.json', 'ar_poses.jsonl', 'images/ar_poses.jsonl', 'poses.pt'))
+        if calibrated and cfg.get('mode') != 'joint_photos':
+            from panorama.pano_ai.tiled_inference import run_tiled_inference
+            return run_tiled_inference(inputs, config['_config_path'], output_path, profile=profile, **kwargs)
+        if calibrated:
+            from .capture import load_capture
+            capture = load_capture(folder)
+            inputs = [capture.image_path(frame) for frame in capture.frames]
+        else:
+            inputs = [folder / 'images' if (folder / 'images').is_dir() else folder]
+    from panorama.pano_ai.joint_inference import stitch_photos
+    from .capture import expand_photo_paths
+    if profile == 'dslr_fisheye':
+        raise ValueError('The joint panorama model expects rectilinear pinhole photos')
+    checkpoint = kwargs.pop('checkpoint', None)
+    if checkpoint is None and cfg.get('photo_checkpoint'):
+        checkpoint = config['_config_path'].parent / cfg['photo_checkpoint']
+    if checkpoint is None:
+        raise ValueError('Provide the joint panorama checkpoint using --checkpoint')
+    if kwargs:
+        raise ValueError(f'Unsupported joint panorama options: {sorted(kwargs)}')
+    return stitch_photos(expand_photo_paths(inputs), checkpoint, output_path,
+                         tile=cfg.get('photo_output_tile', 384))

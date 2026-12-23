@@ -1,4 +1,7 @@
-import os, torch
+import os
+import tempfile
+
+import torch
 
 
 def save_checkpoint(path, model, optimizer=None, epoch=None, ema=None):
@@ -24,3 +27,17 @@ def load_checkpoint(path, model, device="cpu", ema=None, use_ema=False, optimize
         ema.shadow = {k: v.to(device) for k, v in x["ema"].items()}
         ema.copy_to(model) if use_ema else None
     return x
+
+
+def save_atomic(payload, destination):
+    handle, temporary = tempfile.mkstemp(prefix=destination.name + '.', suffix='.tmp',
+                                         dir=destination.parent)
+    try:
+        with os.fdopen(handle, 'wb') as stream:
+            torch.save(payload, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, destination)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)

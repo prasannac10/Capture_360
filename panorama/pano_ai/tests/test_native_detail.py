@@ -1,5 +1,6 @@
 """Neural detail preservation, winner ownership and native-scale training."""
 import tempfile
+import json
 import unittest
 from pathlib import Path
 
@@ -8,7 +9,7 @@ import torch
 import yaml
 from PIL import Image
 
-from panorama.pano_ai.data.native_rgb import NativeRGBSource
+from panorama.pano_ai.data.native_rgb import NativeRGBSource, NativePhotoSource
 from panorama.pano_ai.models.decoder import MultiScalePanoramaDecoder
 from panorama.pano_ai.models.panorama_model import PanoramaModel
 from panorama.pano_ai.models.tile_spherical import project_camera_pixels, panorama_contract
@@ -91,6 +92,27 @@ class NativeDetailTests(unittest.TestCase):
             self.assertLess(float((row[1:] - row[:-1]).abs()[adjacent].max()), .1)
             self.assertFalse(rgb[coverage.expand_as(rgb) == 0].any())
 
+    def test_detail_feather_reduces_small_differences_keeps_conflicting_edges(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sample = self.sample(Path(tmp))
+            region, size, cpu = (0, 0, 128, 256), (128, 256), torch.device('cpu')
+            stripes = np.where(np.arange(32) % 2, 1, -1)
+            for amplitude in (2, 80):
+                for path, sign in zip(sample['frame_paths'], (1, -1)):
+                    pixels = (128 + sign * amplitude * stripes).astype('uint8')
+                    Image.fromarray(np.broadcast_to(pixels[None, :, None], (32, 32, 3))).save(path)
+                baseline = NativeRGBSource(sample)(region, size, cpu)[0]
+                result, valid, _ = NativeRGBSource(sample, blend_consistent_detail=True)(region, size, cpu)
+                if amplitude == 2:
+                    observed = valid.expand_as(result) > 0
+                    self.assertGreater((baseline[observed] - 128/255).abs().max(), .005)
+                    torch.testing.assert_close(result[observed], torch.full_like(result[observed], 128/255),
+                                               atol=1e-6, rtol=0)
+                else:
+                    edges = ((baseline - 128/255).abs() > .1) & (valid > 0)
+                    self.assertTrue(edges.any())
+                    torch.testing.assert_close(result[edges], baseline[edges], atol=1e-6, rtol=0)
+
     def test_native_skip_preserves_texture_and_learned_tile_continuity(self):
         with tempfile.TemporaryDirectory() as tmp:
             source = NativeRGBSource(self.sample(Path(tmp)))
@@ -130,6 +152,41 @@ class NativeDetailTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'do not upscale'):
                 run_scene(model, sample, torch.device('cpu'), 2, False, criterion=criterion)
 
+    def test_learned_fusion_updates_color_and_seam_heads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            torch.manual_seed(42)
+            sample = self.sample(Path(tmp), [(100, 60, 80), (60, 120, 80)])
+            sample['gt_panorama'] = torch.full((3, 32, 64), .3)
+            model = PanoramaModel(feature_dim=8, pano_feature_size=(8, 16), output_size=(32, 64),
+                                  pretrained=False, attention_heads=2, attention_layers=1,
+                                  output_tile=128, detail_mode='learned_fusion')
+            optimizer = torch.optim.AdamW(model.parameters(), lr=.001)
+            loss = run_scene(model, sample, torch.device('cpu'), 2, True, optimizer)
+            self.assertTrue(np.isfinite(loss))
+            for weight in (model.photo_gain.weight, model.decoder.view_fusion.score[-1].weight):
+                self.assertTrue(torch.isfinite(weight.grad).all())
+                self.assertGreater(float(weight.grad.abs().sum()), 0)
+
+    def test_learned_fusion_tiles_match_whole_and_reject_unobserved_pixels(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sample = self.sample(Path(tmp))
+            sample['poses'] = torch.tensor([[165., 0., 0.], [-165., 0., 0.]])
+            source = NativePhotoSource(sample, coverage_size=(32, 64))
+            decoder = MultiScalePanoramaDecoder(4, output_size=(32, 64), refinement_blocks=1,
+                                                output_tile=16, output_overlap=4, detail_mode='learned_fusion')
+            with torch.no_grad():
+                decoder.detail[-1].weight.normal_(0, .03)
+                features = torch.randn(1, 4, 8, 16)
+                gains = torch.tensor([[.9, 1., 1.1], [1.1, 1., .9]])
+                tiled = decoder(features, source, gains=gains)
+                decoder.output_tile = 128
+                whole = decoder(features, source, gains=gains)
+            torch.testing.assert_close(tiled, whole, atol=3e-6, rtol=2e-6)
+            coverage, overlap = source.training_masks((0, 0, 32, 64), (32, 64), features.device)
+            self.assertTrue(overlap[0, 0, 16, 0] and overlap[0, 0, 16, -1])
+            torch.testing.assert_close(coverage[0, 0].bool(), source.coverage_map)
+            self.assertFalse(whole.masked_select(coverage == 0).any())
+
     def test_detail_crop_uses_actual_12k_coordinates(self):
         with tempfile.TemporaryDirectory() as tmp:
             source = NativeRGBSource(self.sample(Path(tmp)))
@@ -154,7 +211,8 @@ class NativeDetailTests(unittest.TestCase):
 
     def test_device_profiles_and_architecture_contract(self):
         config = load_config()
-        self.assertEqual(config['ai_pipeline']['mode'], 'tiled_neural')
+        self.assertEqual(config['ai_pipeline']['mode'], 'joint_photos')
+        self.assertEqual(config['ai_pipeline']['calibrated_mode'], 'tiled_neural')
         self.assertEqual(config['model']['detail']['mode'], 'rgb_residual')
         self.assertNotEqual(panorama_contract('features'), panorama_contract('rgb_residual'))
         for device in ('mobile', 'drone_still'):
@@ -163,8 +221,14 @@ class NativeDetailTests(unittest.TestCase):
         self.assertEqual(validate_frame_set([(1920, 1080)], config['input'])[0], 'mobile_landscape')
 
     def test_checkpoint_training_reload_and_architecture_guard(self):
+        self.check_training_reload('rgb_residual')
+
+    def test_learned_fusion_checkpoint_training_reload(self):
+        self.check_training_reload('learned_fusion')
+
+    def check_training_reload(self, mode):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp) / 'panorama'
             for split in ('train', 'val'):
                 scene = root / split / 'scene'
                 scene.mkdir(parents=True)
@@ -176,6 +240,7 @@ class NativeDetailTests(unittest.TestCase):
                 Image.fromarray((base[0].permute(1, 2, 0).numpy() * 255).round().astype(np.uint8)).save(scene / 'panorama.png')
             config = load_config()
             config.pop('_config_path')
+            config['model']['detail']['mode'] = mode
             config['model'].update(feature_dim=8, pano_feature_height=8, pano_feature_width=16,
                                    tile_size=32, tile_overlap=8, output_height=32, output_width=64,
                                    train_output_height=32, train_output_width=64,
@@ -193,12 +258,33 @@ class NativeDetailTests(unittest.TestCase):
             config['inference'].update(checkpoint=str(checkpoint), output_tile=128, tile_batch_size=2)
             path = root / 'config.yaml'
             path.write_text(yaml.safe_dump(config), encoding='utf-8')
-            train_main(['--config', str(path), '--epochs', '1'])
+            if mode == 'learned_fusion':
+                from panorama.pano_ai.train.run_training import run
+                template = Path(__file__).resolve().parents[1] / 'train/configs/learned_fusion_job.yaml'
+                job = yaml.safe_load(template.read_text())
+                job.update(dataset_root=tmp, output_dir=str(root / 'job_output'),
+                           pipeline_config=str(path), epochs=1, cpu_threads=1)
+                job_path = root / 'job.yaml'
+                job_path.write_text(yaml.safe_dump(job))
+                report = run(job_path)
+                checkpoint = Path(report['tasks']['panorama']['checkpoint'])
+                path = checkpoint.parent / 'training.yaml'
+            else:
+                train_main(['--config', str(path), '--epochs', '1'])
             state = torch.load(checkpoint, map_location='cpu', weights_only=False)
-            self.assertEqual(state['contract'], panorama_contract('rgb_residual'))
+            self.assertEqual(state['contract'], panorama_contract(mode))
             output = run_tiled_inference(root / 'val' / 'scene', path, root / 'output')
             with Image.open(output / 'final_panorama.png') as image:
                 self.assertEqual(image.size, (64, 32))
+            self.assertFalse(json.loads((output / 'metadata.json').read_text())['harmonize_overlaps'])
+            if mode == 'learned_fusion':
+                with self.assertRaisesRegex(ValueError, 'harmonize_overlaps'):
+                    run_tiled_inference(root / 'val' / 'scene', path, root / 'balanced', harmonize_overlaps=True)
+                return
+            balanced = run_tiled_inference(root / 'val' / 'scene', path, root / 'balanced', harmonize_overlaps=True)
+            report = json.loads((balanced / 'metadata.json').read_text())
+            self.assertTrue(report['harmonize_overlaps'])
+            self.assertEqual(len(report['exposure']['rgb_gains']), 2)
             state['contract'] = 'panorama_native_rgb_residual_v6'
             torch.save(state, checkpoint)
             config['inference']['allow_legacy_checkpoint'] = True

@@ -1,0 +1,16 @@
+# Calibrated, aligned native-resolution reference panoramas supervise this stage.
+# Train the separate combined correction model on reviewed outputs of this stitcher.
+dataset_root: ../../../../outputs/training_bundle
+cache_dir: ../../../../outputs/dataset_cache
+output_dir: ../../../../outputs/learned_fusion_training
+pipeline_config: ../../../stitching/config.yaml
+seed: 42
+cpu_threads: 4
+epochs: 20
+tasks: [panorama]
+panorama:
+  model:
+    detail: {mode: learned_fusion, residual_scale: 0.1}
+  training:
+    best_model_name: learned_fusion_best.pt
+    model_name: learned_fusion_last.pt

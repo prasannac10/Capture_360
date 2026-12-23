@@ -38,6 +38,10 @@ class PanoramaModel(nn.Module):
         self.condition = nn.Sequential(
             nn.Linear(feature_dim, feature_dim), nn.Sigmoid()
         )
+        self.photo_gain = nn.Linear(feature_dim, 3) if detail_mode == 'learned_fusion' else None
+        if self.photo_gain is not None:
+            nn.init.zeros_(self.photo_gain.weight)
+            nn.init.zeros_(self.photo_gain.bias)
         self.decoder = MultiScalePanoramaDecoder(
             feature_dim, 3, output_size, output_tile=output_tile,
             detail_mode=detail_mode, residual_scale=residual_scale,
@@ -72,6 +76,7 @@ class PanoramaModel(nn.Module):
         if rotations.shape != (len(image_size), 3, 3):
             raise ValueError('poses must be [N,3] angles or [N,3,3] camera-to-world rotations')
         tokens = []
+        frame_ids = []
         count = 0
         for fi, tiles, xy, wh in batch_factory():
             for st in range(0, tiles.shape[0], tile_batch_size):
@@ -89,6 +94,8 @@ class PanoramaModel(nn.Module):
                     )
                 )
                 count += len(x)
+                if self.photo_gain is not None:
+                    frame_ids.extend([fi] * len(x))
         if not tokens:
             raise ValueError("Scene contains no tiles")
         ctx = self.aggregator(
@@ -98,6 +105,14 @@ class PanoramaModel(nn.Module):
         scene = self.scene_token(
             ctx, torch.ones(1, count, device=dev, dtype=torch.bool)
         )
+        gains = None
+        if self.photo_gain is not None:
+            # Each contextualized tile has seen the whole capture. Pool by camera
+            # so exposure and white balance are consistent across the panorama.
+            ids = torch.tensor(frame_ids, device=dev)
+            pooled = ctx.new_zeros(len(image_size), self.feature_dim).index_add(0, ids, ctx[0])
+            pooled = pooled / ids.bincount(minlength=len(image_size)).clamp_min(1)[:, None]
+            gains = torch.exp2(2 * self.photo_gain(pooled).float().tanh())
         gate = torch.sigmoid(ctx[0])
         sph = torch.zeros(1, self.feature_dim, *self.pano_feature_size, device=dev)
         weight = torch.zeros(1, 1, *self.pano_feature_size, device=dev)
@@ -149,4 +164,4 @@ class PanoramaModel(nn.Module):
         sph, weight = blend_frame(sph, weight, frame_sum, frame_weight, camera_weight)
         spherical = sph / weight.clamp_min(1e-12)
         spherical = spherical * self.condition(scene).view(1, self.feature_dim, 1, 1)
-        return self.decoder(spherical, source_sampler, output_region)
+        return self.decoder(spherical, source_sampler, output_region, gains)
